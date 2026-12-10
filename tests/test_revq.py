@@ -385,6 +385,10 @@ class TestParsing(unittest.TestCase):
         with self.assertRaises(ValueError):
             revq_mod.extract_payload("no json here {")
 
+    def test_generated_agy_entry_parses_without_tomllib(self):
+        line = "cmd = %s" % revq_mod.toml_str(revq_mod.AGY_CMD)
+        self.assertEqual(revq_mod._toml_value(line.split("= ", 1)[1]), revq_mod.AGY_CMD)
+
     def test_toml_subset(self):
         cfg = revq_mod.parse_toml('a = 1 # c\nb = ["x", "y"]\n[[reviewer]]\nname = "n"\ncmd = \'a "b" # c\'\n')
         self.assertEqual(cfg["a"], 1)

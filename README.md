@@ -1,6 +1,6 @@
 # revq
 
-A local review queue for coding agents that works with any harness. Reviewer agents (Codex, Gemini CLI, Claude Code, or anything else with a headless mode) file findings against your commits. The implementing agent can't finish until it has fixed the blocking findings or explained why it won't. Everything stays on your machine: no PR comments, no pushes in the middle of a review, no extra CI runs, and nothing committed to your repositories.
+A local review queue for coding agents that works with any harness. Reviewer agents (Codex, Antigravity CLI (`agy`), Claude Code, or anything else with a headless mode) file findings against your commits. The implementing agent can't finish until it has fixed the blocking findings or explained why it won't. Everything stays on your machine: no PR comments, no pushes in the middle of a review, no extra CI runs, and nothing committed to your repositories.
 
 ```
 implement → commit → agent tries to stop → revq gate: request review, wait
@@ -25,8 +25,8 @@ revq setup
 | `~/.config/revq/config.toml` | your reviewers (detected on this machine), round limit, blocking severities |
 | `~/.config/revq/review.md` | your review standards; added to every reviewer prompt |
 | `~/.claude/settings.json` | a Stop hook running `revq gate` (the file is backed up to `settings.json.revq-bak` first) |
-| `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` | a short marked block: how to act on `revq gate` and how to review with `revq review` |
-| `~/.claude/skills/revq/`, `~/.codex/skills/revq/` | a `revq` skill |
+| `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` | a short marked block: how to act on `revq gate` and how to review with `revq review` (`GEMINI.md` is read by both agy and Gemini CLI) |
+| `~/.claude/skills/revq/`, `~/.codex/skills/revq/`, `~/.gemini/config/skills/revq/` (agy) | a `revq` skill |
 
 `revq setup --uninstall` removes all of these except your config and rules.
 
@@ -72,7 +72,8 @@ Harnesses usually give each session its own git worktree. revq is built for that
 |---|---|---|
 | Claude Code | automatic, through the Stop hook | started by revq (`claude -p`), or interactively via the `revq` instructions/skill |
 | Codex | follows the `~/.codex/AGENTS.md` block: runs `revq gate` before finishing | started by revq (`codex exec`), or interactively |
-| Gemini CLI | follows `~/.gemini/GEMINI.md` | started by revq (`gemini -p`), or interactively |
+| Antigravity CLI (`agy`) | follows `~/.gemini/GEMINI.md` | started by revq (`agy -p`, read-only through permission rules), or interactively |
+| Gemini CLI | follows `~/.gemini/GEMINI.md` | `gemini -p` is still configured, but switched off when agy is installed, because Gemini CLI's Google sign-in no longer works for individual accounts |
 | anything else | call `revq gate` from its stop hook (exit 2 = blocked, reason on stderr), or tell it to run `revq gate` | any CLI that reads a prompt on stdin, configured as a `[[reviewer]]` |
 
 You don't paste prompts. revq builds the review prompt itself: the diff, changes since the last review, earlier findings and how they were resolved, your rules, and the output format. Every `revq` command's output says what to do next. To review interactively in any harness, say "review this with revq". The instructions lead it to `revq review --reviewer <name>`, which prints the task and the `revq submit` command to run at the end.
@@ -99,6 +100,17 @@ reviewer_timeout = 1200    # per reviewer
 name = "codex"
 cmd = 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -'
 ```
+
+The entry that `revq setup` writes for agy:
+
+```toml
+[[reviewer]]
+name = "agy"
+cmd = "agy --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p \"$(cat)\""
+prompt_extra = "Shell commands are disabled for you: rely on the diff included below and read files directly."
+```
+
+agy's headless mode doesn't read stdin, so the prompt is passed as an argument with `"$(cat)"`. In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
 
 A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. `{out}` is replaced by the path of a file to read the answer from; without it, stdout is used. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
 
@@ -138,11 +150,12 @@ This is a prototype. Tested:
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
   - the gate failing open.
-- One real **Codex** review (codex-cli 0.172).
+- Real reviews with **Codex** (codex-cli 0.172) and **agy** (1.5.27). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
 
 Not yet verified:
 
-- Gemini CLI and Claude Code as reviewers.
+- Claude Code as a reviewer.
+- An agy stop hook (agy has hooks; it currently follows the GEMINI.md instruction).
 - Whether `~/.codex/skills` is picked up.
 - A Codex stop hook (Codex has hooks; revq relies on the AGENTS.md instruction for now).
 

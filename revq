@@ -726,8 +726,10 @@ def run_reviewer(repo, rid, name):
         else:
             raise RuntimeError("could not create worktree at %s" % wt)
 
-        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name,
-                              "Your working directory is a snapshot of that commit.")
+        where = "Your working directory is a snapshot of that commit."
+        if rcfg.get("prompt_extra"):
+            where += "\n" + rcfg["prompt_extra"].strip()
+        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name, where)
         with open(os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name)), "w") as f:
             f.write(prompt)
         cmd = rcfg["cmd"].replace("{out}", out_path).replace("{worktree}", wt)
@@ -1264,15 +1266,26 @@ Examples:
 """
 
 
+AGY_CMD = ('agy --settings \'{"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)"]}}\' '
+           '-p "$(cat)"')
+AGY_NOTE = "Shell commands are disabled for you: rely on the diff included below and read files directly."
+
+
 def toml_reviewers():
+    """(name, cmd, enabled, prompt_extra) for reviewer CLIs found on this machine."""
     found = []
     if shutil.which("codex"):
-        found.append(('codex', 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -', True))
+        found.append(('codex', 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -', True, None))
+    if shutil.which("agy"):
+        # Antigravity CLI. Read-only via permission rules (deny beats allow); its headless mode
+        # does not read stdin, so the prompt is passed as an argument.
+        found.append(("agy", AGY_CMD, True, AGY_NOTE))
     if shutil.which("gemini"):
-        found.append(('gemini', 'gemini --approval-mode plan --skip-trust -p "Do the review task given on stdin."', True))
+        found.append(('gemini', 'gemini --approval-mode plan --skip-trust -p "Do the review task given on stdin."',
+                      not shutil.which("agy"), None))
     if shutil.which("claude"):
         found.append(('claude', 'claude -p --allowedTools "Read Grep Glob Bash(git diff:*) Bash(git show:*) '
-                                'Bash(git log:*) Bash(git blame:*)"', False))
+                                'Bash(git log:*) Bash(git blame:*)"', False, None))
     return found
 
 
@@ -1293,12 +1306,21 @@ def default_toml(header="# revq configuration for this repository. Commit this f
     ]
     found = toml_reviewers()
     if not found:
-        found = [("codex", "codex exec --sandbox read-only -o {out} -", False)]
-    for name, cmd, enabled in found:
-        lines += ["", "[[reviewer]]", 'name = "%s"' % name, "cmd = '%s'" % cmd]
+        found = [("codex", "codex exec --sandbox read-only -o {out} -", False, None)]
+    for name, cmd, enabled, extra in found:
+        lines += ["", "[[reviewer]]", 'name = "%s"' % name, "cmd = %s" % toml_str(cmd)]
+        if extra:
+            lines.append("prompt_extra = %s" % toml_str(extra))
         if not enabled:
             lines.append("enabled = false")
     return "\n".join(lines) + "\n"
+
+
+def toml_str(v):
+    """A TOML string that also parses with the fallback parser (literal if possible, else basic)."""
+    if "'" not in v and "\n" not in v:
+        return "'%s'" % v
+    return json.dumps(v)
 
 
 def upsert_block(path, block, start="<!-- revq:start -->", end="<!-- revq:end -->"):
@@ -1426,7 +1448,11 @@ def harness_targets(home):
     if os.path.isdir(os.path.join(home, ".codex")) or shutil.which("codex"):
         out.append(("Codex", "codex", os.path.join(home, ".codex", "AGENTS.md"),
                     os.path.join(home, ".codex", "skills"), False))
-    if os.path.isdir(os.path.join(home, ".gemini")) or shutil.which("gemini"):
+    # Antigravity CLI (agy) and Gemini CLI both read ~/.gemini/GEMINI.md; prefer agy when present.
+    if shutil.which("agy") or os.path.isdir(os.path.join(home, ".gemini", "antigravity-cli")):
+        out.append(("Antigravity CLI", "agy", os.path.join(home, ".gemini", "GEMINI.md"),
+                    os.path.join(home, ".gemini", "config", "skills"), False))
+    elif os.path.isdir(os.path.join(home, ".gemini")) or shutil.which("gemini"):
         sk = os.path.join(home, ".gemini", "skills")
         out.append(("Gemini CLI", "gemini", os.path.join(home, ".gemini", "GEMINI.md"),
                     sk if os.path.isdir(sk) else None, False))
