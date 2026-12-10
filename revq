@@ -1449,9 +1449,8 @@ def hook_entry(command):
 
 
 def install_claude_hook(path, command, backup=False):
-    """Add the Stop hook unless a revq gate hook exists. An entry exactly as an older revq setup wrote
-    it with an unquoted executable path is repaired in place. Returns the entry added or repaired,
-    or None if nothing changed."""
+    """Add the Stop hook unless a revq gate hook is already there. Returns (entry added or None,
+    command of an existing revq gate hook or None). Existing hooks are never modified."""
     data = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -1460,31 +1459,19 @@ def install_claude_hook(path, command, backup=False):
             except ValueError:
                 die("%s is not valid JSON; add the Stop hook by hand" % path)
     stop = data.setdefault("hooks", {}).setdefault("Stop", [])
-    entry = hook_entry(command)
-    # Pre-0.3 setup wrote the path unquoted. That entry is broken only if the path needs quoting;
-    # an unquoted path that works is left alone (it may be the user's own hook).
-    legacy = hook_entry(self_path()) if shlex.quote(self_path()) != self_path() else None
-    result = None
     for group in stop:
-        hs = group.get("hooks", [])
-        for i, h in enumerate(hs):
-            if legacy and h == legacy and legacy != entry:
-                hs[i] = result = entry
-                break
+        for h in group.get("hooks", []):
             if "revq" in h.get("command", "") and " gate" in h.get("command", ""):
-                return None
-        if result:
-            break
-    if not result:
-        stop.append({"hooks": [entry]})
-        result = entry
+                return None, h.get("command")
+    entry = hook_entry(command)
+    stop.append({"hooks": [entry]})
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if backup:
         backup_once(path)
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    return result
+    return entry, None
 
 
 def remove_claude_hook(path, entry):
@@ -1592,14 +1579,20 @@ def write_install_record(rec):
         f.write("\n")
 
 
+SETUP_NOTES = []
+
+
 def setup_claude_hook(settings, cmd):
-    """Install the Stop hook and record exactly the entry setup added (or repaired), so uninstall
-    removes that and nothing else. Hooks setup did not write are never recorded."""
-    added = install_claude_hook(settings, cmd, backup=True)
+    """Install the Stop hook and record exactly the entry setup added, so uninstall removes that and
+    nothing else. Hooks setup did not write are never recorded or changed."""
+    added, existing = install_claude_hook(settings, cmd, backup=True)
     if added:
         rec = read_install_record()
         rec["claude_hook"] = {"settings": settings, "entry": added}
         write_install_record(rec)
+    elif existing and existing != cmd + " gate":
+        SETUP_NOTES.append("Kept your existing Stop hook `%s` in %s unchanged. If it doesn't run, change it "
+                           "to `%s gate`." % (existing, settings, cmd))
     return bool(added)
 
 
@@ -1659,6 +1652,8 @@ def cmd_setup(a):
             do("add skill %s" % os.path.join(skills, "revq"), write_if_missing,
                os.path.join(skills, "revq", "SKILL.md"), SKILL_MD)
     print("\n".join("  " + x for x in actions))
+    for n in SETUP_NOTES:
+        print("  Note: " + n)
     if a.dry_run:
         return 0
     print("""
@@ -1779,7 +1774,7 @@ def cmd_init(a):
         settings = os.path.join(root, ".claude", "settings.local.json" if a.local else "settings.json")
         # Committed config must not contain this machine's path; local settings may.
         hook_cmd = cmd if a.local else "revq"
-        note(bool(install_claude_hook(settings, hook_cmd)), os.path.relpath(settings, root) + " (Stop hook)")
+        note(bool(install_claude_hook(settings, hook_cmd)[0]), os.path.relpath(settings, root) + " (Stop hook)")
 
     for d in [".claude/skills/revq", ".agents/skills/revq"]:
         note(write_if_missing(os.path.join(root, d, "SKILL.md"), SKILL_MD), d + "/SKILL.md")

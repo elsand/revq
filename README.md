@@ -156,7 +156,7 @@ This is a prototype. Tested:
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
   - the gate failing open;
   - committed config not being trusted by default;
-  - uninstall removing only the exact entry setup added, and repairing hooks from older versions;
+  - setup never changing an existing revq hook, and uninstall removing only the exact entry setup added;
   - filenames that aren't valid UTF-8;
   - the fallback config reader.
 - Real reviews with **Codex** (codex-cli 0.172) and **agy** (1.5.27). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.

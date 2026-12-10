@@ -547,7 +547,7 @@ class TestSetup(RepoCase):
         self.revq("setup", "--uninstall")
         self.assertEqual(json.load(open(path))["hooks"]["Stop"], [{"hooks": [theirs]}])
 
-    def test_setup_repairs_old_unquoted_hook(self):
+    def test_existing_revq_hook_is_left_alone_with_a_note(self):
         bindir = os.path.join(self.home, "my tools")
         os.makedirs(bindir)
         exe = os.path.join(bindir, "revq")
@@ -555,22 +555,15 @@ class TestSetup(RepoCase):
         claude = os.path.join(self.home, ".claude")
         os.makedirs(claude)
         path = os.path.join(claude, "settings.json")
-        exe_real = os.path.realpath(exe)
-        old = {"type": "command", "command": exe_real + " gate", "timeout": 1800}  # as 0.2 wrote it
+        old = {"type": "command", "command": os.path.realpath(exe) + " gate", "timeout": 1800}  # 0.2 style
         json.dump({"hooks": {"Stop": [{"hooks": [old]}]}}, open(path, "w"))
         env = dict(self.env, PATH="/usr/bin:/bin")
-        subprocess.run([sys.executable, exe, "setup"], env=env, check=True, stdout=subprocess.DEVNULL)
-        hooks = json.load(open(path))["hooks"]["Stop"]
-        self.assertEqual(len(hooks), 1)
-        cmd = hooks[0]["hooks"][0]["command"]
-        self.assertEqual(cmd, shlex.quote(exe_real) + " gate")
-        r = subprocess.run(["/bin/sh", "-c", cmd], env=env, cwd=self.dir, universal_newlines=True,
-                           input=json.dumps({"hook_event_name": "Stop", "cwd": self.dir}),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        out = subprocess.run([sys.executable, exe, "setup"], env=env, check=True, stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout
+        self.assertIn("Kept your existing Stop hook", out)
+        self.assertIn(shlex.quote(os.path.realpath(exe)) + " gate", out)
         subprocess.run([sys.executable, exe, "setup", "--uninstall"], env=env, check=True, stdout=subprocess.DEVNULL)
-        self.assertNotIn("hooks", json.load(open(path)))
-
+        self.assertEqual(json.load(open(path))["hooks"]["Stop"][0]["hooks"], [old])
 
 class TestParsing(unittest.TestCase):
     def test_dirty_decodes_losslessly(self):
