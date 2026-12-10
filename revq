@@ -11,11 +11,12 @@ Run `revq guide` for the agent-facing protocol, `revq --help` for commands.
 
 import argparse
 import fcntl
-import hashlib
+import fnmatch
 import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -24,7 +25,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SEVERITIES = ["blocker", "major", "minor", "nit"]
 RESOLUTIONS = ["fixed", "wontfix", "duplicate"]
 
@@ -35,6 +36,7 @@ DEFAULT_CONFIG = {
     "reviewer_timeout": 1200,
     "max_diff_chars": 150000,
     "base": "",
+    "auto_enable": [],
     "reviewer": [],
 }
 
@@ -125,7 +127,7 @@ def _toml_value(v):
         raise ValueError("unsupported TOML value: %s" % v)
 
 
-def parse_toml(text):
+def parse_toml(text, where="config"):
     try:
         import tomllib  # Python 3.11+
         return tomllib.loads(text)
@@ -148,23 +150,60 @@ def parse_toml(text):
             try:
                 cur[k.strip()] = _toml_value(v.strip())
             except ValueError as e:
-                die(".revq.toml line %d: %s (single-line values only on Python < 3.11)" % (n, e))
+                die("%s line %d: %s (single-line values only on Python < 3.11)" % (where, n, e))
         else:
-            die(".revq.toml line %d: cannot parse: %s" % (n, raw))
+            die("%s line %d: cannot parse: %s" % (where, n, raw))
     return root
 
 
-def load_config(root):
+def global_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "revq")
+
+
+def config_layers(repo):
+    """Config files, lowest precedence first: personal global, committed (optional, for teams),
+    personal per-repository (inside .git, shared by all worktrees, never committed)."""
+    layers = [("global", os.path.join(global_dir(), "config.toml"))]
+    if repo is not None:
+        layers += [("committed", os.path.join(repo.root, ".revq.toml")),
+                   ("repo-local", os.path.join(repo.store, "config.toml"))]
+    return layers
+
+
+def rules_layers(repo):
+    layers = [("global", os.path.join(global_dir(), "review.md"))]
+    if repo is not None:
+        layers += [("committed", os.path.join(repo.root, ".revq", "review.md")),
+                   ("repo-local", os.path.join(repo.store, "review.md"))]
+    return layers
+
+
+def load_config(repo):
     cfg = dict(DEFAULT_CONFIG)
-    path = os.path.join(root, ".revq.toml")
-    if os.path.exists(path):
-        with open(path) as f:
-            cfg.update(parse_toml(f.read()))
-    for r in cfg.get("reviewer", []):
-        if "name" not in r or "cmd" not in r:
-            die(".revq.toml: every [[reviewer]] needs name and cmd")
+    cfg["_sources"] = []
+    for label, path in config_layers(repo):
+        if os.path.exists(path):
+            with open(path) as f:
+                layer = parse_toml(f.read(), where=path)
+            for r in layer.get("reviewer", []):
+                if "name" not in r or "cmd" not in r:
+                    die("%s: every [[reviewer]] needs name and cmd" % path)
+            cfg.update(layer)  # a layer that defines [[reviewer]] replaces the whole list
+            cfg["_sources"].append(path)
     cfg["reviewer"] = [r for r in cfg.get("reviewer", []) if r.get("enabled", True)]
     return cfg
+
+
+def load_rules(repo):
+    parts = []
+    for label, path in rules_layers(repo):
+        if os.path.exists(path):
+            with open(path) as f:
+                text = re.sub(r"<!--.*?-->", "", f.read(), flags=re.S).strip()
+            if text:
+                parts.append(text)
+    return "\n\n".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -181,7 +220,6 @@ class Repo(object):
         if not os.path.isabs(common):
             common = os.path.normpath(os.path.join(cwd, common))
         self.store = os.path.join(common, "revq")
-        os.makedirs(os.path.join(self.store, "runs"), exist_ok=True)
         self.events_path = os.path.join(self.store, "events.jsonl")
         self.lock_path = os.path.join(self.store, "lock")
 
@@ -191,15 +229,49 @@ class Repo(object):
     def head(self):
         return self.git(["rev-parse", "HEAD"])
 
+    def ensure_store(self):
+        os.makedirs(os.path.join(self.store, "runs"), exist_ok=True)
+
     def branch(self):
         b = self.git(["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
         return b or None
+
+    def key(self):
+        """What review state is attached to: the branch, or for a detached-HEAD worktree its path."""
+        return self.branch() or "ws:" + self.root
+
+    def worktree_paths(self):
+        out = self.git(["worktree", "list", "--porcelain"], check=False)
+        return [l[len("worktree "):] for l in out.splitlines() if l.startswith("worktree ")]
 
     def resolve(self, rev):
         return self.git(["rev-parse", "--verify", rev + "^{commit}"])
 
     def dirty(self):
-        return self.git(["status", "--porcelain"])
+        """Uncommitted changes, ignoring other worktrees nested inside this one."""
+        out = self.git(["status", "--porcelain", "--untracked-files=all"])
+        nested = []
+        for p in self.worktree_paths():
+            rp = os.path.realpath(p)
+            if rp != os.path.realpath(self.root) and rp.startswith(os.path.realpath(self.root) + os.sep):
+                nested.append(os.path.relpath(rp, os.path.realpath(self.root)))
+        keep = []
+        for line in out.splitlines():
+            path = line[3:].strip('"').rstrip("/")
+            if line.startswith("??") and any(path == n or path.startswith(n + "/") for n in nested):
+                continue
+            keep.append(line)
+        return "\n".join(keep)
+
+    def base_names(self, cfg):
+        """Branch names that are never auto-enabled (the base branch and its usual names)."""
+        names = {"main", "master"}
+        ref = self.base_ref(cfg)
+        if ref:
+            names.add(ref.split("/", 1)[1] if ref.startswith("origin/") else ref)
+        if cfg.get("base"):
+            names.add(cfg["base"])
+        return names
 
     def base_ref(self, cfg):
         cands = [cfg.get("base")] if cfg.get("base") else []
@@ -214,6 +286,7 @@ class Repo(object):
 
     @contextmanager
     def locked(self):
+        self.ensure_store()
         with open(self.lock_path, "a") as lf:
             fcntl.flock(lf, fcntl.LOCK_EX)
             try:
@@ -227,6 +300,7 @@ class Repo(object):
         ev.setdefault("ts", now())
         ev.setdefault("by", os.environ.get("REVQ_ACTOR") or default_actor())
         line = json.dumps(ev, sort_keys=True) + "\n"
+        self.ensure_store()
         with open(self.events_path, "a") as f:
             f.write(line)
             f.flush()
@@ -271,6 +345,7 @@ class State(object):
         self.reviews = {}
         self.enabled = {}
         self.enabled_ts = {}
+        self.auto = []
         for ev in events:
             getattr(self, "_on_" + ev.get("type", "").replace(".", "_"), lambda e: None)(ev)
 
@@ -281,6 +356,26 @@ class State(object):
 
     def _on_branch_disabled(self, ev):
         self.enabled[ev["branch"]] = False
+
+    def _on_auto_enabled(self, ev):
+        if ev["pattern"] not in self.auto:
+            self.auto.append(ev["pattern"])
+
+    def _on_auto_disabled(self, ev):
+        if ev["pattern"] in self.auto:
+            self.auto.remove(ev["pattern"])
+
+    def enabled_why(self, key, cfg, base_names):
+        """Return a reason string if review is on for this branch/workspace, else None."""
+        explicit = self.enabled.get(key)
+        if explicit is not None:
+            return "enabled" if explicit else None
+        if key in base_names:
+            return None
+        for pat in list(cfg.get("auto_enable") or []) + self.auto:
+            if fnmatch.fnmatchcase(key, pat):
+                return "auto-enabled by pattern %r" % pat
+        return None
 
     def _on_review_requested(self, ev):
         r = dict(ev)
@@ -481,7 +576,8 @@ Rules:
 - Do NOT modify files, commit, push, or run `revq` yourself. Read files and use read-only git \
 commands (git diff, git show, git log, git blame) as needed.
 - Report real problems: bugs, wrong behavior, security issues, data loss, races, broken error \
-handling, missing tests for risky logic, and violations of the repository rules below.
+handling, missing tests for risky logic, layering violations, duplications and violations of the \
+repository rules below.
 - Prefer a few high-confidence findings over many speculative ones. Skip pure style preferences. \
 An empty list is a fine answer.
 - Each finding must be specific and actionable, with a file path relative to the repository root \
@@ -532,12 +628,9 @@ def build_prompt(repo, cfg, branch, sha, reviewer, where):
     parts = [PROMPT_HEAD.format(repo=os.path.basename(repo.root), branch=branch or "(detached)",
                                 sha=sha, where=where)]
 
-    rules_path = os.path.join(repo.root, ".revq", "review.md")
-    if os.path.exists(rules_path):
-        with open(rules_path) as f:
-            rules = f.read().strip()
-        if rules:
-            parts.append("## Repository review rules\n\n" + rules + "\n")
+    rules = load_rules(repo)
+    if rules:
+        parts.append("## Review rules\n\n" + rules + "\n")
 
     parts.append("## What to review\n")
     if base:
@@ -611,7 +704,7 @@ def request_review(repo, cfg, branch, sha, reviewers=None):
 
 def run_reviewer(repo, rid, name):
     """Internal: executed in the background by request_review."""
-    cfg = load_config(repo.root)
+    cfg = load_config(repo)
     st = repo.state()
     r = st.reviews.get(rid)
     rcfg = next((x for x in cfg["reviewer"] if x["name"] == name), None)
@@ -757,31 +850,48 @@ def get_repo():
 
 
 def branch_or_die(repo, name=None):
-    b = name or repo.branch()
-    if not b:
-        die("HEAD is detached; pass --branch")
-    return b
+    """The branch (or detached workspace) to act on."""
+    return name or repo.key()
+
+
+def label(key):
+    return key[3:] + " (detached worktree)" if key.startswith("ws:") else key
 
 
 def cmd_enable(a):
     repo = get_repo()
+    cfg = load_config(repo)
+    names = ", ".join(r["name"] for r in cfg["reviewer"]) or "none configured (run `revq setup` or `revq config`)"
+    pattern = "*" if a.repo else a.auto
+    if pattern:
+        repo.append({"type": "auto.enabled", "pattern": pattern})
+        print("revq auto-enabled in this repository for branches matching %r%s (all worktrees; never %s). "
+              "Reviewers: %s." % (pattern, " and detached worktrees" if pattern == "*" else "",
+                                  "/".join(sorted(repo.base_names(cfg))), names))
+        return 0
     b = branch_or_die(repo, a.branch)
     repo.append({"type": "branch.enabled", "branch": b})
-    cfg = load_config(repo.root)
-    names = ", ".join(r["name"] for r in cfg["reviewer"]) or "none configured (edit .revq.toml)"
-    print("revq enabled on %s (reviewers: %s, max %d rounds)." % (b, names, int(cfg["max_rounds"])))
+    print("revq enabled on %s (reviewers: %s, max %d rounds)." % (label(b), names, int(cfg["max_rounds"])))
 
 
 def cmd_disable(a):
     repo = get_repo()
+    pattern = "*" if a.repo else a.auto
+    if pattern:
+        st = repo.state()
+        if pattern not in st.auto:
+            die("pattern %r is not enabled here (enabled: %s)" % (pattern, ", ".join(st.auto) or "none"))
+        repo.append({"type": "auto.disabled", "pattern": pattern})
+        print("revq no longer auto-enables %r in this repository." % pattern)
+        return 0
     b = branch_or_die(repo, a.branch)
     repo.append({"type": "branch.disabled", "branch": b})
-    print("revq disabled on %s." % b)
+    print("revq disabled on %s." % label(b))
 
 
 def cmd_request(a):
     repo = get_repo()
-    cfg = load_config(repo.root)
+    cfg = load_config(repo)
     b = branch_or_die(repo, a.branch)
     sha = repo.resolve(a.sha)
     rid = request_review(repo, cfg, b, sha, a.reviewer)
@@ -793,7 +903,7 @@ def cmd_request(a):
 
 def cmd_wait(a):
     repo = get_repo()
-    cfg = load_config(repo.root)
+    cfg = load_config(repo)
     st = repo.state()
     rid = a.rid
     if not rid:
@@ -888,13 +998,15 @@ def cmd_comment(a):
 
 def cmd_status(a):
     repo = get_repo()
-    cfg = load_config(repo.root)
+    cfg = load_config(repo)
     st = repo.state()
-    b = repo.branch()
-    print("Branch:    %s (%s)" % (b or "(detached)", "enabled" if st.enabled.get(b) else "not enabled"))
+    b = repo.key()
+    why = st.enabled_why(b, cfg, repo.base_names(cfg))
+    print("Branch:    %s (%s)" % (label(b), why or "not enabled"))
+    auto = list(cfg.get("auto_enable") or []) + st.auto
+    print("Auto:      %s" % (", ".join(auto) or "none"))
     print("Reviewers: %s" % (", ".join(r["name"] for r in cfg["reviewer"]) or "none"))
-    if not b:
-        return 0
+    print("Config:    %s" % (", ".join(cfg["_sources"]) or "defaults only"))
     rs = st.branch_reviews(b)
     print("Rounds:    %d of %d" % (len(rs), int(cfg["max_rounds"])))
     counts = {}
@@ -909,9 +1021,9 @@ def cmd_status(a):
 def cmd_review(a):
     """Print a review task for an interactive reviewer."""
     repo = get_repo()
-    cfg = load_config(repo.root)
+    cfg = load_config(repo)
     sha = repo.resolve(a.sha)
-    b = a.branch or repo.branch()
+    b = a.branch or repo.key()
     name = a.reviewer or "manual"
     cmd = revq_command()
     where = ("Your working directory is the live checkout; if it has uncommitted changes, review the commit, "
@@ -920,7 +1032,7 @@ def cmd_review(a):
     print("## Submitting\n\nWhen you are done, save your final json block to a file and run:\n\n"
           "    %s submit --reviewer %s --sha %s --branch %s < your-result.json\n\n"
           "(`submit` also accepts your whole answer as text and picks out the last json block.)"
-          % (cmd, name, sha, b))
+          % (cmd, shlex.quote(name), sha, shlex.quote(b)))
     return 0
 
 
@@ -984,19 +1096,32 @@ def cmd_gate(a):
     g = Gate(fmt)
     if os.environ.get("REVQ_REVIEWER"):
         return g.allow()
+    try:
+        return gate(a, hook, fmt, g)
+    except SystemExit as e:
+        if e.code in (0, None):
+            raise
+        return g.allow("gate error, not blocking (see message above).")
+    except Exception as e:  # noqa: BLE001 - a broken gate must never trap the agent
+        return g.allow("gate error, not blocking: %s" % e)
+
+
+def gate(a, hook, fmt, g):
     cwd = (hook or {}).get("cwd") or os.getcwd()
     try:
         repo = Repo(cwd)
     except NotARepo:
         return g.allow()
-    cfg = load_config(repo.root)
-    b = repo.branch()
+    cfg = load_config(repo)
+    b = repo.key()
     st = repo.state()
-    if not b or not st.enabled.get(b):
-        return g.allow(None if fmt == "hook" else "not enabled on this branch; nothing to do.")
+    if not st.enabled_why(b, cfg, repo.base_names(cfg)):
+        return g.allow(None if fmt == "hook" else "not enabled on %s; nothing to do." % label(b))
+    if not git_ok(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo.root):
+        return g.allow(None if fmt == "hook" else "no commits yet; nothing to review.")
     cmd = revq_command()
     if not cfg["reviewer"]:
-        return g.allow("no reviewers configured in .revq.toml; skipping review.")
+        return g.allow("no reviewers configured (`%s config`); skipping review." % cmd)
 
     if repo.dirty():
         return g.block("revq: you have uncommitted changes. Commit your work (or add stray files to "
@@ -1015,7 +1140,7 @@ def cmd_gate(a):
     elif len(rounds) >= int(cfg["max_rounds"]):
         n = len(st.branch_findings(b, ["open"]))
         return g.allow("review round limit (%d) reached on %s; %s is unreviewed and %d finding(s) are open. "
-                       "A human should decide (`%s status`, `%s list`)." % (int(cfg["max_rounds"]), b, short(sha),
+                       "A human should decide (`%s status`, `%s list`)." % (int(cfg["max_rounds"]), label(b), short(sha),
                                                                           n, cmd, cmd))
     else:
         rid = request_review(repo, cfg, b, sha)
@@ -1151,9 +1276,9 @@ def toml_reviewers():
     return found
 
 
-def default_toml():
+def default_toml(header="# revq configuration for this repository. Commit this file."):
     lines = [
-        "# revq configuration. Commit this file.",
+        header,
         "# Single-line values only if you run revq on Python < 3.11.",
         "",
         "max_rounds = 3                      # review rounds per enabled branch before handing to a human",
@@ -1183,6 +1308,7 @@ def upsert_block(path, block, start="<!-- revq:start -->", end="<!-- revq:end --
     else:
         new = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block
     if new != text:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "w") as f:
             f.write(new)
         return True
@@ -1198,7 +1324,12 @@ def write_if_missing(path, content):
     return True
 
 
-def install_claude_hook(path, command):
+def backup_once(path):
+    if os.path.exists(path) and not os.path.exists(path + ".revq-bak"):
+        shutil.copy2(path, path + ".revq-bak")
+
+
+def install_claude_hook(path, command, backup=False):
     data = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -1213,10 +1344,198 @@ def install_claude_hook(path, command):
                 return False
     stop.append({"hooks": [{"type": "command", "command": command + " gate", "timeout": 1800}]})
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if backup:
+        backup_once(path)
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
     return True
+
+
+def remove_claude_hook(path):
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        try:
+            data = json.load(f)
+        except ValueError:
+            return False
+    stop = data.get("hooks", {}).get("Stop")
+    if not stop:
+        return False
+    changed = False
+    for group in list(stop):
+        hs = group.get("hooks", [])
+        keep = [h for h in hs if not ("revq" in h.get("command", "") and h.get("command", "").endswith(" gate"))]
+        if len(keep) != len(hs):
+            changed = True
+            if keep:
+                group["hooks"] = keep
+            else:
+                stop.remove(group)
+    if not changed:
+        return False
+    if not stop:
+        del data["hooks"]["Stop"]
+        if not data["hooks"]:
+            del data["hooks"]
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    return True
+
+
+def remove_block(path, start="<!-- revq:start -->", end="<!-- revq:end -->"):
+    if not os.path.exists(path):
+        return False
+    text = open(path).read()
+    if start not in text or end not in text:
+        return False
+    new = text[:text.index(start)].rstrip("\n") + "\n" + text[text.index(end) + len(end):].lstrip("\n")
+    with open(path, "w") as f:
+        f.write(new.lstrip("\n") if new.strip() else "")
+    return True
+
+
+GLOBAL_BLOCK = """<!-- revq:start -->
+## Local code review (revq)
+
+`revq` is a local review queue that the coding agents on this machine share. Its commands print \
+the next steps; follow their output.
+
+- **When implementing** in a git repository: {impl}
+- **When asked to review** changes with revq (or "locally"): run `revq review --reviewer {name}` and \
+follow it.
+- `revq guide` explains the protocol.
+<!-- revq:end -->
+"""
+
+IMPL_HOOK = ("a Stop hook runs `revq gate` when you finish. If it reports open findings, fix them (or "
+             "decide deliberately not to), commit, record each outcome with `revq resolve`, and finish again.")
+IMPL_MANUAL = ("before you finish, run `revq gate`. It exits 0 right away unless review is enabled for "
+               "the branch; if it reports anything, follow its instructions and run it again until it exits 0.")
+
+
+def harness_targets(home):
+    """(harness, reviewer name, instructions file, skills dir or None, has stop hook) for harnesses
+    that look installed on this machine."""
+    out = []
+    if os.path.isdir(os.path.join(home, ".claude")) or shutil.which("claude"):
+        out.append(("Claude Code", "claude", os.path.join(home, ".claude", "CLAUDE.md"),
+                    os.path.join(home, ".claude", "skills"), True))
+    if os.path.isdir(os.path.join(home, ".codex")) or shutil.which("codex"):
+        out.append(("Codex", "codex", os.path.join(home, ".codex", "AGENTS.md"),
+                    os.path.join(home, ".codex", "skills"), False))
+    if os.path.isdir(os.path.join(home, ".gemini")) or shutil.which("gemini"):
+        sk = os.path.join(home, ".gemini", "skills")
+        out.append(("Gemini CLI", "gemini", os.path.join(home, ".gemini", "GEMINI.md"),
+                    sk if os.path.isdir(sk) else None, False))
+    return out
+
+
+def cmd_setup(a):
+    """Machine-wide, personal install: nothing is written into any repository."""
+    home = os.path.expanduser("~")
+    cmd = revq_command()
+    actions = []
+
+    def do(desc, fn, *args):
+        if a.dry_run:
+            actions.append("would " + desc)
+            return
+        changed = fn(*args)
+        actions.append(("" if changed else "(unchanged) ") + desc)
+
+    gdir = global_dir()
+    if a.uninstall:
+        for harness, name, instr, skills, hook in harness_targets(home):
+            do("remove revq block from " + instr, remove_block, instr)
+            if skills:
+                sk = os.path.join(skills, "revq", "SKILL.md")
+                do("remove " + os.path.dirname(sk), remove_skill, sk)
+            if hook:
+                do("remove Stop hook from ~/.claude/settings.json", remove_claude_hook,
+                   os.path.join(home, ".claude", "settings.json"))
+        print("\n".join("  " + x for x in actions))
+        print("\nKept %s (your config and rules) and all review data in each repository's .git/revq." % gdir)
+        return 0
+
+    do("write %s (reviewers found on this machine)" % os.path.join(gdir, "config.toml"), write_if_missing,
+       os.path.join(gdir, "config.toml"),
+       default_toml("# revq personal configuration (all repositories). Override per repository with\n"
+                    "# .git/revq/config.toml (see `revq config`)."))
+    do("write %s (your review rules)" % os.path.join(gdir, "review.md"), write_if_missing,
+       os.path.join(gdir, "review.md"), REVIEW_MD)
+    for harness, name, instr, skills, hook in harness_targets(home):
+        if hook and not a.no_hook:
+            impl = IMPL_HOOK
+            do("add Stop hook `%s gate` to ~/.claude/settings.json (backup: settings.json.revq-bak)" % cmd,
+               install_claude_hook, os.path.join(home, ".claude", "settings.json"), cmd, True)
+        else:
+            impl = IMPL_MANUAL
+        do("add %s instructions to %s" % (harness, instr), upsert_block, instr,
+           GLOBAL_BLOCK.format(impl=impl, name=name))
+        if skills:
+            do("add skill %s" % os.path.join(skills, "revq"), write_if_missing,
+               os.path.join(skills, "revq", "SKILL.md"), SKILL_MD)
+    print("\n".join("  " + x for x in actions))
+    if a.dry_run:
+        return 0
+    print("""
+Nothing was written into any repository. Next:
+  - Check the reviewers in {g}/config.toml and add your standards to {g}/review.md.
+  - In a repository: `{c} enable --repo` to review every branch and worktree except main,
+    `{c} enable --auto 'claude/*'` for matching branches, or `{c} enable` for the current one.
+  - Undo everything with `{c} setup --uninstall`.""".format(g=gdir, c=cmd))
+    if cmd != "revq":
+        print("  - revq is not on your PATH; hooks use %s. Consider: ln -s %s ~/.local/bin/revq" % (cmd, cmd))
+    return 0
+
+
+def remove_skill(path):
+    if not os.path.exists(path) or open(path).read() != SKILL_MD:
+        return False
+    os.remove(path)
+    try:
+        os.rmdir(os.path.dirname(path))
+    except OSError:
+        pass
+    return True
+
+
+def cmd_config(a):
+    repo = None
+    try:
+        repo = Repo()
+    except NotARepo:
+        pass
+    if a.path:
+        layers = dict(config_layers(repo))
+        rl = dict(rules_layers(repo))
+        if a.path not in layers:
+            die("no %s layer here (choose from: %s)" % (a.path, ", ".join(layers)))
+        print(rl[a.path] if a.rules else layers[a.path])
+        return 0
+    cfg = load_config(repo)
+    print("Config files (later wins):")
+    for label_, path in config_layers(repo):
+        print("  %-10s %s%s" % (label_, path, "" if os.path.exists(path) else "  (none)"))
+    print("Review rules (all are used):")
+    for label_, path in rules_layers(repo):
+        print("  %-10s %s%s" % (label_, path, "" if os.path.exists(path) else "  (none)"))
+    print("Effective:")
+    for k in sorted(cfg):
+        if k in ("reviewer", "_sources"):
+            continue
+        print("  %s = %s" % (k, json.dumps(cfg[k])))
+    for r in cfg["reviewer"]:
+        print("  reviewer %s: %s" % (r["name"], r["cmd"]))
+    if repo is not None:
+        st = repo.state()
+        if st.auto:
+            print("  auto_enable (from `revq enable --auto/--repo`): %s" % json.dumps(st.auto))
+    return 0
+
 
 
 def cmd_init(a):
@@ -1293,12 +1612,17 @@ IF YOU ARE REVIEWING
     to record your result.
 
 FOR HUMANS
-  revq init        set up config and harness adapters in this repository
-  revq enable      turn the gate on for the current branch (resets the round counter)
-  revq disable     turn it off
+  revq setup       one-time personal install: config in ~/.config/revq, Claude Code Stop hook,
+                   instructions for Claude/Codex/Gemini. Writes nothing into repositories.
+  revq enable      review the current branch (or detached worktree)
+       --repo      ... every branch and worktree in this repository except the base branch
+       --auto PAT  ... every branch matching a glob, e.g. 'claude/*'
+  revq disable     the same options, to turn it off
+  revq config      which config/rules files apply; per-repo overrides live in .git/revq/
   revq request     ask reviewers to review HEAD now (--wait to block)
   revq export      markdown summary, e.g. for the PR description
   revq log         raw events
+  revq init        for teams only: committed config and adapters in the repository
 """
 
 
@@ -1311,7 +1635,18 @@ def main(argv=None):
     p.add_argument("--version", action="version", version="revq " + VERSION)
     sub = p.add_subparsers(dest="cmd")
 
-    s = sub.add_parser("init", help="write config and harness adapters into this repository")
+    s = sub.add_parser("setup", help="one-time personal install for this machine (writes nothing into repos)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--uninstall", action="store_true")
+    s.add_argument("--no-hook", action="store_true", help="do not add the Claude Code Stop hook")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("config", help="show config files and effective settings")
+    s.add_argument("--path", metavar="LAYER", help="print the path of a layer: global, committed or repo-local")
+    s.add_argument("--rules", action="store_true", help="with --path: the review rules file instead")
+    s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("init", help="for teams: write committed config and adapters into this repository")
     s.add_argument("--no-hook", action="store_true", help="do not install the Claude Code Stop hook")
     s.add_argument("--local", action="store_true", help="put the hook in .claude/settings.local.json")
     s.set_defaults(fn=cmd_init)
@@ -1319,10 +1654,14 @@ def main(argv=None):
     s = sub.add_parser("guide", help="print the agent-facing protocol")
     s.set_defaults(fn=cmd_guide)
 
-    for name, fn, hlp in [("enable", cmd_enable, "enable the gate on a branch"),
-                          ("disable", cmd_disable, "disable the gate on a branch")]:
+    for name, fn, hlp in [("enable", cmd_enable, "turn review on for this branch/worktree or a pattern"),
+                          ("disable", cmd_disable, "turn it off")]:
         s = sub.add_parser(name, help=hlp)
-        s.add_argument("--branch")
+        g = s.add_mutually_exclusive_group()
+        g.add_argument("--branch", help="a branch other than the current one")
+        g.add_argument("--auto", metavar="PATTERN", help="every branch matching a glob, e.g. 'claude/*'")
+        g.add_argument("--repo", action="store_true",
+                       help="every branch and detached worktree in this repository except the base branch")
         s.set_defaults(fn=fn)
 
     s = sub.add_parser("status", help="branch, rounds, findings, recent reviews")

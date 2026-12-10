@@ -40,6 +40,9 @@ class RepoCase(unittest.TestCase):
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         for k in ("REVQ_REVIEWER", "CLAUDECODE"):
             self.env.pop(k, None)
+        self.home = tempfile.mkdtemp(prefix="revq-home-")
+        self.env["HOME"] = self.home
+        self.env["XDG_CONFIG_HOME"] = os.path.join(self.home, ".config")
         self.git("init", "-q", "-b", "main")
         self.write("README", "hello\n")
         self.write(".revq.toml", CONFIG.format(py=sys.executable, fake=FAKE))
@@ -48,6 +51,7 @@ class RepoCase(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.home, ignore_errors=True)
 
     def git(self, *args):
         return subprocess.run(["git"] + list(args), cwd=self.dir, env=self.env, check=True,
@@ -69,9 +73,12 @@ class RepoCase(unittest.TestCase):
                               input=stdin if stdin is not None else "", stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
 
-    def hook_gate(self, **env):
-        return self.revq("gate", stdin=json.dumps({"hook_event_name": "Stop", "cwd": self.dir,
+    def hook_gate(self, cwd=None, **env):
+        return self.revq("gate", stdin=json.dumps({"hook_event_name": "Stop", "cwd": cwd or self.dir,
                                                    "stop_hook_active": False}), env=env)
+
+    def store(self, *parts):
+        return os.path.join(self.dir, ".git", "revq", *parts)
 
 
 class TestLoop(RepoCase):
@@ -201,7 +208,169 @@ class TestInit(RepoCase):
         for p in [".revq.toml", ".revq/review.md", "GEMINI.md", ".claude/skills/revq/SKILL.md",
                   ".agents/skills/revq/SKILL.md"]:
             self.assertTrue(os.path.exists(os.path.join(self.dir, p)), p)
-        revq_mod.load_config(self.dir)  # generated config parses
+        revq_mod.parse_toml(open(os.path.join(self.dir, ".revq.toml")).read())  # generated config parses
+
+
+class TestPersonalAndWorkspaces(RepoCase):
+    """Nothing committed; config outside the tree; worktrees as harness workspaces."""
+
+    def setUp(self):
+        RepoCase.setUp(self)
+        self.git("checkout", "-q", "main")
+        self.git("rm", "-q", ".revq.toml")
+        self.commit("no committed revq config")
+        self.git("checkout", "-q", "feature")
+        self.git("reset", "-q", "--hard", "main")
+        os.makedirs(self.store(), exist_ok=True)
+        with open(self.store("config.toml"), "w") as f:
+            f.write(CONFIG.format(py=sys.executable, fake=FAKE))
+
+    def test_repo_local_config_and_clean_tree(self):
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_global_config(self):
+        os.remove(self.store("config.toml"))
+        gdir = os.path.join(self.home, ".config", "revq")
+        os.makedirs(gdir)
+        with open(os.path.join(gdir, "config.toml"), "w") as f:
+            f.write(CONFIG.format(py=sys.executable, fake=FAKE))
+        with open(os.path.join(gdir, "review.md"), "w") as f:
+            f.write("<!-- comment -->\nAlways check for BUG markers.\n")
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.assertIn("Always check for BUG markers.", self.revq("review").stdout)
+        self.assertNotIn("<!-- comment -->", self.revq("review").stdout)
+        self.revq("enable")
+        self.assertEqual(self.hook_gate().returncode, 2)
+
+    def test_enable_repo_covers_branches_but_not_main(self):
+        self.revq("enable", "--repo")
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.assertEqual(self.hook_gate().returncode, 2)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "feature")
+        self.assertEqual(self.hook_gate().returncode, 0)  # base branch is never auto-enabled
+        self.git("checkout", "-q", "feature")
+        self.revq("disable", "--branch", "feature")
+        self.assertEqual(self.hook_gate().returncode, 0)  # explicit disable beats auto
+
+    def test_auto_pattern(self):
+        self.revq("enable", "--auto", "claude/*")
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.assertEqual(self.hook_gate().returncode, 0)  # 'feature' does not match
+        self.git("checkout", "-q", "-b", "claude/session-1")
+        self.assertEqual(self.hook_gate().returncode, 2)
+        self.assertIn("claude/*", self.revq("status").stdout)
+        self.revq("disable", "--auto", "claude/*")
+        self.assertEqual(self.hook_gate().returncode, 0)
+
+    def test_branch_worktree_shares_queue(self):
+        ws = os.path.join(self.home, "ws1")
+        self.git("worktree", "add", "-q", "-b", "claude/ws1", ws)
+        with open(os.path.join(ws, "app.py"), "w") as f:
+            f.write("BUG\n")
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "x"], cwd=ws, env=self.env, check=True)
+        self.revq("enable", "--auto", "claude/*")
+        self.assertEqual(self.hook_gate(cwd=ws).returncode, 2)
+        self.assertIn("[F1]", self.revq("list", "--branch", "claude/ws1").stdout)  # visible from main checkout
+
+    def test_detached_worktree(self):
+        ws = os.path.join(self.home, "ws2")
+        self.git("worktree", "add", "-q", "--detach", ws)
+        with open(os.path.join(ws, "app.py"), "w") as f:
+            f.write("BUG\n")
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "x"], cwd=ws, env=self.env, check=True)
+        r = subprocess.run([sys.executable, REVQ, "enable"], cwd=ws, env=self.env,
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("detached worktree", r.stdout)
+        self.assertEqual(self.hook_gate(cwd=ws).returncode, 2)
+        r = subprocess.run([sys.executable, REVQ, "list"], cwd=ws, env=self.env,
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertIn("[F1]", r.stdout)
+
+    def test_detached_worktree_auto_enabled_by_repo(self):
+        self.revq("enable", "--repo")
+        ws = os.path.join(self.home, "ws3")
+        self.git("worktree", "add", "-q", "--detach", ws)
+        with open(os.path.join(ws, "app.py"), "w") as f:
+            f.write("BUG\n")
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "x"], cwd=ws, env=self.env, check=True)
+        self.assertEqual(self.hook_gate(cwd=ws).returncode, 2)
+
+    def test_nested_worktree_is_not_dirty(self):
+        self.write("app.py", "ok\n")
+        self.commit("app")
+        self.git("worktree", "add", "-q", "-b", "claude/nested", os.path.join(self.dir, ".claude", "worktrees", "n"))
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertNotIn("uncommitted", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.write("stray.txt", "x")  # a real untracked file still counts
+        self.assertIn("uncommitted", self.hook_gate().stderr)
+
+    def test_gate_leaves_no_trace_when_not_enabled(self):
+        shutil.rmtree(self.store())
+        self.assertEqual(self.hook_gate().returncode, 0)
+        self.assertFalse(os.path.exists(self.store()))
+
+    def test_gate_fails_open(self):
+        with open(self.store("config.toml"), "w") as f:
+            f.write("this is not toml\n")
+        self.revq("enable", "--branch", "feature")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("gate error", r.stdout)
+
+    def test_gate_outside_git(self):
+        r = self.revq("gate", stdin=json.dumps({"hook_event_name": "Stop", "cwd": self.home}))
+        self.assertEqual(r.returncode, 0)
+
+
+class TestSetup(RepoCase):
+    def test_setup_idempotent_and_uninstall(self):
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        os.makedirs(os.path.join(self.home, ".codex"))
+        with open(os.path.join(claude, "settings.json"), "w") as f:
+            json.dump({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}}, f)
+        with open(os.path.join(claude, "CLAUDE.md"), "w") as f:
+            f.write("# Mine\n")
+        before = self.git("status", "--porcelain")
+        out = self.revq("setup").stdout
+        self.assertIn("Nothing was written into any repository", out)
+        self.assertEqual(self.git("status", "--porcelain"), before)
+        settings = json.load(open(os.path.join(claude, "settings.json")))
+        cmds = [h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]]
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(any(c.endswith(" gate") for c in cmds))
+        self.assertEqual(settings["model"], "x")
+        self.assertTrue(os.path.exists(os.path.join(claude, "settings.json.revq-bak")))
+        md = open(os.path.join(claude, "CLAUDE.md")).read()
+        self.assertIn("# Mine", md)
+        self.assertIn("Stop hook runs `revq gate`", md)
+        self.assertIn("--reviewer codex", open(os.path.join(self.home, ".codex", "AGENTS.md")).read())
+        self.assertTrue(os.path.exists(os.path.join(self.home, ".config", "revq", "config.toml")))
+        self.assertTrue(os.path.exists(os.path.join(claude, "skills", "revq", "SKILL.md")))
+        revq_mod.parse_toml(open(os.path.join(self.home, ".config", "revq", "config.toml")).read())
+
+        self.assertNotIn("\n  add", "\n" + self.revq("setup").stdout.split("Nothing")[0])  # idempotent
+
+        self.revq("setup", "--uninstall")
+        settings = json.load(open(os.path.join(claude, "settings.json")))
+        self.assertEqual([h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]], ["other"])
+        self.assertEqual(open(os.path.join(claude, "CLAUDE.md")).read().strip(), "# Mine")
+        self.assertFalse(os.path.exists(os.path.join(claude, "skills", "revq")))
 
 
 class TestParsing(unittest.TestCase):
