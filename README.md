@@ -173,3 +173,7 @@ Ideas:
 - Re-review when only resolutions changed (today a wontfix with no new commit isn't re-checked).
 - Move findings' line numbers to follow later commits.
 - A shared store location for setups that use clones instead of worktrees.
+
+## License
+
+[MIT](LICENSE)
