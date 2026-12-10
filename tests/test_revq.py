@@ -158,6 +158,45 @@ class TestLoop(RepoCase):
         self.revq("request", "--wait")
         self.assertIn("Reviews:   1, all manual", self.revq("status").stdout)
 
+    def test_follow_up_round_reviews_only_new_changes(self):
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        self.hook_gate()
+        first = open(self.store("runs", "R1-alice.prompt.md")).read()
+        self.assertNotIn("Follow-up round", first)
+        reviewed = self.git("rev-parse", "HEAD").strip()
+        self.write("other.py", "x = 1\n")
+        self.commit("unrelated")
+        self.hook_gate()
+        second = open(self.store("runs", "R2-alice.prompt.md")).read()
+        self.assertIn("Follow-up round", second)
+        self.assertIn(reviewed, second)
+        self.assertIn("other.py", second.split("Follow-up round")[1])
+        self.assertNotIn("x = 1", second)
+
+    def test_diff_file_only_for_reviewers_that_ask(self):
+        self.write(".revq.toml", CONFIG.format(py=sys.executable, fake=FAKE).replace(
+            'name = "bob"', 'name = "bob"\ndiff_file = true'))
+        self.write("app.py", "y = 2  # BUG\n")
+        self.commit("app")
+        self.revq("trust")
+        self.revq("enable")
+        self.hook_gate()
+        alice = open(self.store("runs", "R1-alice.prompt.md")).read()
+        bob = open(self.store("runs", "R1-bob.prompt.md")).read()
+        self.assertNotIn("R1-alice.diff", alice)
+        path = self.store("runs", "R1-bob.diff")
+        self.assertIn(path, bob)
+        self.assertIn("+y = 2  # BUG", open(path).read())
+        self.write("app.py", "y = 2\n")
+        self.commit("fix")
+        self.hook_gate()
+        bob2 = open(self.store("runs", "R2-bob.prompt.md")).read()
+        inc = self.store("runs", "R2-bob.since-last.diff")
+        self.assertIn(inc, bob2)
+        self.assertIn("-y = 2  # BUG", open(inc).read())
+
     def test_dirty_tree_blocks(self):
         self.write("app.py", "ok\n")
         self.commit("app")
@@ -213,7 +252,9 @@ class TestLoop(RepoCase):
         self.commit("app")
         task = self.revq("review", "--reviewer", "gemini").stdout
         self.assertIn("revq submit --reviewer gemini", task.replace(REVQ, "revq"))
-        self.assertIn("+y = 2  # BUG", task)
+        self.assertNotIn("+y = 2  # BUG", task)  # the diff is not inlined
+        self.assertIn("git diff ", task)
+        self.assertIn(" app.py | 1 +", task)
         answer = 'I looked.\n```json\n{"findings":[{"file":"app.py","line":1,"severity":"blocker","title":"t"}]}\n```\n'
         r = self.revq("submit", "--reviewer", "gemini", stdin=answer)
         self.assertIn("1 new finding", r.stdout)

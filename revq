@@ -36,8 +36,7 @@ DEFAULT_CONFIG = {
     "block_on": ["blocker", "major"],
     "wait_timeout": 1500,
     "reviewer_timeout": 1200,
-    "max_diff_chars": 150000,
-    "base": "",
+        "base": "",
     "auto_enable": [],
     "reviewer": [],
 }
@@ -200,7 +199,7 @@ def rules_layers(repo):
 # Keys a committed (repository-supplied) .revq.toml may set without `revq trust`. Everything else,
 # notably reviewer commands and auto_enable, could make the global hook run code chosen by whoever
 # wrote the repository, so it needs explicit local trust of that exact file content.
-SAFE_COMMITTED_KEYS = {"max_rounds", "block_on", "wait_timeout", "reviewer_timeout", "max_diff_chars"}
+SAFE_COMMITTED_KEYS = {"max_rounds", "block_on", "wait_timeout", "reviewer_timeout"}
 
 
 def read_hashed(path):
@@ -684,19 +683,65 @@ implementer's wontfix/duplicate reasoning; say why). Do not repeat a still-open 
 """
 
 
-def capped(text, limit, what):
-    if len(text) <= limit:
+def head_lines(text, n):
+    lines = text.splitlines()
+    if len(lines) <= n:
         return text
-    return text[:limit] + "\n\n[... %s truncated at %d chars; inspect the rest with git ...]\n" % (what, limit)
+    return "\n".join(lines[:n] + ["... (%d more lines)" % (len(lines) - n)])
 
 
-def build_prompt(repo, cfg, branch, sha, reviewer, where, limit=None):
+def needs_verdict(f, reviewer):
+    """Resolved (fixed/wontfix/duplicate) and this reviewer has not commented on it since."""
+    if f["status"] == "open":
+        return False
+    last = max(i for i, h in enumerate(f["history"]) if h.get("type") == "finding.resolved")
+    return not any(h.get("by") == "reviewer:" + reviewer for h in f["history"][last + 1:])
+
+
+def one_line(text, n=300):
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n - 3] + "..."
+
+
+def findings_section(known, reviewer):
+    """Compact: full context only where this reviewer must give a verdict; one line for the rest."""
+    def head(f):
+        return "%s [%s, %s] %s:%s %s (by %s)" % (f["fid"], f["status"], f["severity"], f.get("file"),
+                                                 f.get("line"), f["title"], f["reviewer"])
+    verdict = [f for f in known if needs_verdict(f, reviewer)]
+    open_f = [f for f in known if f["status"] == "open"]
+    settled = [f for f in known if f not in verdict and f not in open_f]
+    out = ["## Previously reported findings on this branch\n"]
+    if verdict:
+        out.append("Give a verdict on each of these; the implementer says they are handled:\n")
+        for f in verdict:
+            res = f.get("resolution") or {}
+            how = f["status"] + (" in %s" % short(res["sha"]) if res.get("sha") and f["status"] == "fixed" else "")
+            if res.get("dup_of"):
+                how += " of %s" % res["dup_of"]
+            out.append("- " + head(f))
+            out.append("    implementer: %s. %s" % (how, one_line(res.get("note"))))
+        out.append("")
+    if open_f:
+        out.append("Still open (already reported; do not report them again):\n")
+        out += ["- " + head(f) for f in open_f]
+        out.append("")
+    if settled:
+        out.append("Already settled (for context only):\n")
+        out += ["- " + head(f) for f in settled]
+        out.append("")
+    return "\n".join(out)
+
+
+def build_prompt(repo, cfg, branch, sha, reviewer, where, diff_prefix=None):
+    """The review task. It names commits and the git commands to inspect them; the diff itself is not
+    inlined, since reviewers read what they need. With diff_prefix (for reviewers that cannot run git),
+    the diffs are written to <diff_prefix>.diff / .since-last.diff and their paths given instead."""
     st = repo.state()
     base_ref = repo.base_ref(cfg)
     base = repo.git(["merge-base", base_ref, sha], check=False) if base_ref else ""
     if not base or base == sha:
         base = repo.git(["rev-parse", "--verify", "--quiet", sha + "~1"], check=False)
-    limit = int(limit or cfg.get("max_diff_chars", 150000))
     parts = [PROMPT_HEAD.format(repo=os.path.basename(repo.root), branch=branch or "(detached)",
                                 sha=sha, where=where)]
 
@@ -704,45 +749,51 @@ def build_prompt(repo, cfg, branch, sha, reviewer, where, limit=None):
     if rules:
         parts.append("## Review rules\n\n" + rules + "\n")
 
-    parts.append("## What to review\n")
-    if base:
-        log = repo.git(["log", "--oneline", "--no-decorate", "%s..%s" % (base, sha)], check=False)
-        stat = repo.git(["diff", "--stat", base, sha], check=False)
-        diff = repo.git(["diff", base, sha], check=False)
-        label = base_ref or "parent"
-        parts.append("All changes on this branch relative to %s (`git diff %s %s`).\n\nCommits:\n```\n%s\n```\n\n"
-                     "```\n%s\n```\n\n```diff\n%s\n```\n" % (label, short(base), short(sha), log, stat,
-                                                              capped(diff, limit, "diff")))
-    else:
-        parts.append("This is the root commit; review the files in the working directory.\n")
+    def write_diff(suffix, a, b):
+        path = diff_prefix + suffix
+        with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(repo.git(["diff", a, b], check=False) + "\n")
+        return path
 
     prev = st.last_reviewed_sha(branch, reviewer, before_sha=sha) if branch else None
-    if prev and prev != sha and git_ok(["merge-base", "--is-ancestor", prev, sha], cwd=repo.root):
-        inc = repo.git(["diff", prev, sha], check=False)
-        parts.append("### Changes since your previous review (%s..%s)\n\nThese are mostly the implementer's "
-                     "responses to findings. Check that each claimed fix works and did not break anything.\n\n"
-                     "```diff\n%s\n```\n" % (short(prev), short(sha), capped(inc, limit // 2, "incremental diff")))
+    if prev and (prev == sha or not git_ok(["merge-base", "--is-ancestor", prev, sha], cwd=repo.root)):
+        prev = None  # rewritten history: fall back to a full review
+
+    parts.append("## What to review\n")
+    if not base:
+        parts.append("This is the root commit; review the files in the working directory.\n")
+    else:
+        log = repo.git(["log", "--oneline", "--no-decorate", "%s..%s" % (base, sha)], check=False)
+        stat = repo.git(["diff", "--stat=120", base, sha], check=False)
+        label = base_ref or "parent"
+        parts.append("The branch's changes relative to %s:\n\n- base: `%s`\n- under review: `%s`\n\n"
+                     "Commits:\n```\n%s\n```\n\nFiles changed:\n```\n%s\n```\n"
+                     % (label, base, sha, head_lines(log, 100), head_lines(stat, 200)))
+        if diff_prefix:
+            parts.append("You cannot run git, so the full diff (`git diff %s %s`) is in this file; read the parts "
+                         "you need:\n\n    %s\n" % (short(base), short(sha), write_diff(".diff", base, sha)))
+        else:
+            parts.append("The diff is not included here. Inspect what you need with read-only git commands, for "
+                         "example `git diff %s %s -- <path>`, `git log -p %s..%s`, `git show <commit>`, or read the "
+                         "files in your working directory.\n" % (short(base), short(sha), short(base), short(sha)))
+
+    if prev:
+        inc_stat = repo.git(["diff", "--stat=120", prev, sha], check=False)
+        inc_log = repo.git(["log", "--oneline", "--no-decorate", "%s..%s" % (prev, sha)], check=False)
+        parts.append("### Follow-up round: changes since your previous review\n\n"
+                     "You already reviewed this branch at `%s`. Do NOT review the whole branch again. Review only "
+                     "what changed since then (`git diff %s %s`), which is mostly the implementer's responses to "
+                     "findings: check that each claimed fix works, and look for problems the new changes introduce, "
+                     "including in code they affect.\n\nCommits since then:\n```\n%s\n```\n\nFiles changed since "
+                     "then:\n```\n%s\n```\n" % (prev, short(prev), short(sha), head_lines(inc_log or "(none)", 100),
+                                                   head_lines(inc_stat or "(none)", 200)))
+        if diff_prefix:
+            parts.append("The diff since your previous review is in this file:\n\n    %s\n"
+                         % write_diff(".since-last.diff", prev, sha))
 
     known = st.branch_findings(branch) if branch else []
     if known:
-        lines = ["## Previously reported findings on this branch\n"]
-        for f in known:
-            lines.append("- %s [%s, %s] %s:%s %s (by %s)" % (
-                f["fid"], f["status"], f["severity"], f.get("file"), f.get("line"), f["title"], f["reviewer"]))
-            res = f.get("resolution")
-            if res and f["status"] != "open":
-                extra = res.get("note") or ""
-                if res.get("dup_of"):
-                    extra = ("duplicate of %s. " % res["dup_of"]) + extra
-                if res.get("sha"):
-                    extra = ("in %s. " % short(res["sha"])) + extra
-                lines.append("    implementer: %s %s" % (f["status"], extra.strip()))
-            for h in f["history"]:
-                if h.get("type") == "comment":
-                    lines.append("    comment (%s): %s" % (h.get("by"), h.get("text")))
-        lines.append("\nGive a verdict for each finding marked fixed, wontfix or duplicate (especially your own). "
-                     "Do not re-report open findings.\n")
-        parts.append("\n".join(lines))
+        parts.append(findings_section(known, reviewer))
 
     parts.append(PROMPT_OUTPUT)
     return clean("\n".join(parts))
@@ -828,7 +879,8 @@ def run_reviewer(repo, rid, name):
         where = "Your working directory is a snapshot of that commit."
         if rcfg.get("prompt_extra"):
             where += "\n" + rcfg["prompt_extra"].strip()
-        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name, where, rcfg.get("max_diff_chars"))
+        diff_prefix = os.path.join(repo.store, "runs", "%s-%s" % (rid, name)) if rcfg.get("diff_file") else None
+        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name, where, diff_prefix)
         prompt_file = os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name))
         with open(prompt_file, "w") as f:
             f.write(prompt)
@@ -1143,7 +1195,12 @@ def cmd_review(a):
     cmd = revq_command()
     where = ("Your working directory is the live checkout; if it has uncommitted changes, review the commit, "
              "not the working tree (use `git show %s:<path>`)." % short(sha))
-    print(build_prompt(repo, cfg, b, sha, name, where))
+    rcfg = next((x for x in cfg["reviewer"] if x["name"] == name), {})
+    diff_prefix = None
+    if rcfg.get("diff_file"):
+        os.makedirs(os.path.join(repo.store, "runs"), exist_ok=True)
+        diff_prefix = os.path.join(repo.store, "runs", "manual-%s-%s" % (name, short(sha)))
+    print(build_prompt(repo, cfg, b, sha, name, where, diff_prefix))
     print("## Submitting\n\nWhen you are done, save your final json block to a file and run:\n\n"
           "    %s submit --reviewer %s --sha %s --branch %s < your-result.json\n\n"
           "(`submit` also accepts your whole answer as text and picks out the last json block.)"
@@ -1383,11 +1440,12 @@ Examples:
 AGY_CMD = ('agy --settings \'{"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)"]}}\' '
            '-p \'Read this file and carry out the code review task it describes, ending with the json block it '
            'asks for: \'{prompt_file}')
-AGY_NOTE = "Shell commands are disabled for you: rely on the diff included below and read files directly."
+AGY_NOTE = "Shell commands are disabled for you: use the diff files named below and read files directly."
 
 
 def toml_reviewers():
-    """(name, cmd, enabled, prompt_extra) for reviewer CLIs found on this machine."""
+    """(name, cmd, enabled, prompt_extra) for reviewer CLIs found on this machine. A reviewer with a
+    prompt_extra of AGY_NOTE also gets diff_file = true."""
     found = []
     if shutil.which("codex"):
         found.append(('codex', 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -', True, None))
@@ -1426,6 +1484,8 @@ def default_toml(header="# revq configuration for this repository. Commit this f
         lines += ["", "[[reviewer]]", 'name = "%s"' % name, "cmd = %s" % toml_str(cmd)]
         if extra:
             lines.append("prompt_extra = %s" % toml_str(extra))
+        if extra == AGY_NOTE:
+            lines.append("diff_file = true                    # cannot run git, so it gets the diffs as files")
         if not enabled:
             lines.append("enabled = false")
     return "\n".join(lines) + "\n"

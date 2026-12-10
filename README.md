@@ -83,7 +83,7 @@ You don't paste prompts. revq builds the review prompt itself: the diff, changes
 `revq config` shows which files apply. Layers, with the last one winning:
 
 1. `~/.config/revq/config.toml`: personal defaults
-2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`). This file comes from whoever wrote the repository. Until you run `revq trust`, it may set only `max_rounds`, `block_on`, `wait_timeout`, `reviewer_timeout` and `max_diff_chars`. Reviewer commands and `auto_enable` from it are ignored, so a cloned repository can't make your global hook run its own commands. Trust applies to the exact file contents, so any change to the file requires `revq trust` again. `revq init` trusts the file it writes.
+2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`). This file comes from whoever wrote the repository. Until you run `revq trust`, it may set only `max_rounds`, `block_on`, `wait_timeout` and `reviewer_timeout`. Reviewer commands and `auto_enable` from it are ignored, so a cloned repository can't make your global hook run its own commands. Trust applies to the exact file contents, so any change to the file requires `revq trust` again. `revq init` trusts the file it writes.
 3. `.git/revq/config.toml`: personal overrides for one repository (`revq config --path repo-local`)
 
 All `review.md` files that exist are used together, from the matching places (`~/.config/revq/`, `.revq/`, `.git/revq/`).
@@ -107,7 +107,8 @@ The entry that `revq setup` writes for agy:
 [[reviewer]]
 name = "agy"
 cmd = "agy --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p 'Read this file and carry out the code review task it describes, ending with the json block it asks for: '{prompt_file}"
-prompt_extra = "Shell commands are disabled for you: rely on the diff included below and read files directly."
+prompt_extra = "Shell commands are disabled for you: use the diff files named below and read files directly."
+diff_file = true
 ```
 
 agy's headless mode doesn't read stdin, and Linux limits how long a single command-line argument can be, so agy reads the prompt from the file revq saves (`{prompt_file}`). In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
@@ -117,7 +118,15 @@ A layer that defines `[[reviewer]]` entries replaces the reviewer list from earl
 - `{out}`: a file to read the answer from; without it, stdout is used.
 - `{worktree}`: the reviewer's worktree.
 
-Per-reviewer keys: `prompt_extra`, `max_diff_chars`, `timeout`, `enabled`, `unset_env` (more variables to remove).
+Per-reviewer keys: `prompt_extra`, `diff_file`, `timeout`, `enabled`, `unset_env` (more variables to remove).
+
+### What reviewers get
+
+The prompt doesn't include the diff. It names the base commit and the commit under review, lists the commits and the files changed (`git diff --stat`), and tells the reviewer to inspect what it needs with read-only git commands. Reviewers that can't run git (agy, whose commands are all blocked) set `diff_file = true`: revq writes the diff to a file in `.git/revq/runs/` and gives its path instead.
+
+From a reviewer's second round on a branch, the prompt names the commit it last reviewed and asks it to review only the changes since then, mostly the implementer's fixes, rather than the whole branch again. With `diff_file`, that diff gets its own file too. If the branch was rebased so the earlier commit is no longer an ancestor, the round is a full review.
+
+Earlier findings are listed one line each. Only the ones this reviewer still has to give a verdict on include the implementer's note.
 
 Reviewers don't inherit the variables that tie a process to the Claude Code session that started the gate (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, the messaging socket and similar). A Claude Code reviewer therefore runs as its own session, using the `claude` command-line tool's own sign-in. Your settings such as `ANTHROPIC_API_KEY` or `CLAUDE_CONFIG_DIR` are kept. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
 
@@ -152,7 +161,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 49 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 51 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
