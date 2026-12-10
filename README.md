@@ -150,7 +150,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 41 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 44 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;

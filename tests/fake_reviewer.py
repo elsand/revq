@@ -12,6 +12,9 @@ import sys
 
 prompt = sys.stdin.read()
 name = os.environ.get("REVQ_REVIEWER", "fake")
+if "## Output" not in prompt:
+    sys.stderr.write("fake reviewer: no review prompt received\n")
+    sys.exit(4)
 lines = open("app.py").read().splitlines() if os.path.exists("app.py") else []
 bug_lines = [i + 1 for i, l in enumerate(lines) if "BUG" in l]
 

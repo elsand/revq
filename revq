@@ -772,10 +772,10 @@ def request_review(repo, cfg, branch, sha, reviewers=None):
 def substitute(cmd, values):
     """Replace {name} placeholders with shell-quoted values. A placeholder already wrapped in quotes
     ("{x}" or '{x}') is treated like the bare form, so both styles get a single correct quoting."""
-    for k, v in values.items():
-        bare = "{%s}" % k
-        cmd = cmd.replace('"%s"' % bare, bare).replace("'%s'" % bare, bare).replace(bare, shlex.quote(v))
-    return cmd
+    names = "|".join(re.escape(k) for k in values)
+    pattern = re.compile(r"""(["']?)\{(%s)\}\1""" % names)
+    # One pass over the original text, so a substituted value is never scanned again.
+    return pattern.sub(lambda m: shlex.quote(values[m.group(2)]), cmd)
 
 
 def run_reviewer(repo, rid, name):
@@ -1449,12 +1449,14 @@ def install_claude_hook(path, command, backup=False):
                 die("%s is not valid JSON; add the Stop hook by hand" % path)
     stop = data.setdefault("hooks", {}).setdefault("Stop", [])
     entry = hook_entry(command)
-    legacy = hook_entry(self_path())  # pre-0.3 setup did not quote the path
+    # Pre-0.3 setup wrote the path unquoted. That entry is broken only if the path needs quoting;
+    # an unquoted path that works is left alone (it may be the user's own hook).
+    legacy = hook_entry(self_path()) if shlex.quote(self_path()) != self_path() else None
     result = None
     for group in stop:
         hs = group.get("hooks", [])
         for i, h in enumerate(hs):
-            if h == legacy and legacy != entry:
+            if legacy and h == legacy and legacy != entry:
                 hs[i] = result = entry
                 break
             if "revq" in h.get("command", "") and " gate" in h.get("command", ""):

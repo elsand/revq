@@ -484,6 +484,22 @@ class TestSetup(RepoCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_keeps_users_working_absolute_path_hook(self):
+        # revq at a path that needs no quoting, plus the user's own hook pointing at it directly.
+        bindir = os.path.join(self.home, "bin")
+        os.makedirs(bindir)
+        exe = os.path.join(bindir, "revq")
+        shutil.copy(REVQ, exe)
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        path = os.path.join(claude, "settings.json")
+        mine = {"type": "command", "command": os.path.realpath(exe) + " gate", "timeout": 1800}
+        json.dump({"hooks": {"Stop": [{"hooks": [mine]}]}}, open(path, "w"))
+        env = dict(self.env, PATH=bindir + ":/usr/bin:/bin")
+        subprocess.run([sys.executable, exe, "setup"], env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([sys.executable, exe, "setup", "--uninstall"], env=env, check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(json.load(open(path))["hooks"]["Stop"][0]["hooks"], [mine])
+
     def test_never_claims_an_identical_hook_it_did_not_add(self):
         claude = os.path.join(self.home, ".claude")
         os.makedirs(claude)
@@ -545,6 +561,16 @@ class TestParsing(unittest.TestCase):
                 return "?? bad\udcff.txt\0?? nested/w\xf6rk/\0R  new.py\0old.py\0"
 
         self.assertEqual(FakeRepo().dirty(), "?? bad\\xff.txt\nR  new.py")
+
+    def test_substitute_does_not_rescan_values(self):
+        v = {"worktree": "/x/{prompt_file}/y", "prompt_file": "/p"}
+        self.assertEqual(revq_mod.substitute("cd {worktree} && cat {prompt_file}", v),
+                         "cd " + shlex.quote("/x/{prompt_file}/y") + " && cat /p")
+
+    def test_fake_reviewer_rejects_missing_prompt(self):
+        r = subprocess.run([sys.executable, FAKE], input="", universal_newlines=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 4)
 
     def test_substitute_handles_both_quoting_styles(self):
         v = {"worktree": "/a b/it's"}
