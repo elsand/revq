@@ -27,7 +27,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SEVERITIES = ["blocker", "major", "minor", "nit"]
 RESOLUTIONS = ["fixed", "wontfix", "duplicate"]
 
@@ -56,11 +56,18 @@ def now():
 
 
 def git(args, cwd=None, check=True):
-    p = subprocess.run(["git"] + args, cwd=cwd, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, universal_newlines=True)
+    # surrogateescape: filenames and file contents need not be valid UTF-8, and a decoding error
+    # must never make the gate fail open. Use clean() before showing or sending such text.
+    p = subprocess.run(["git"] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       encoding="utf-8", errors="surrogateescape")
     if check and p.returncode != 0:
         raise RuntimeError("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
     return p.stdout.rstrip("\n")
+
+
+def clean(text):
+    """Make text from git safe to print, store or send: undecodable bytes become \\xNN escapes."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def git_ok(args, cwd=None):
@@ -196,9 +203,11 @@ def rules_layers(repo):
 SAFE_COMMITTED_KEYS = {"max_rounds", "block_on", "wait_timeout", "reviewer_timeout", "max_diff_chars"}
 
 
-def file_hash(path):
+def read_hashed(path):
+    """Read a file once; return (text, sha256). Parsing and trust checks must use the same bytes."""
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+        data = f.read()
+    return data.decode("utf-8", "replace"), hashlib.sha256(data).hexdigest()
 
 
 def load_config(repo):
@@ -208,9 +217,9 @@ def load_config(repo):
     trusted = repo.state().trusted if repo is not None else set()
     for label, path in config_layers(repo):
         if os.path.exists(path):
-            with open(path) as f:
-                layer = parse_toml(f.read(), where=path)
-            if label == "committed" and file_hash(path) not in trusted:
+            text, digest = read_hashed(path)
+            layer = parse_toml(text, where=path)
+            if label == "committed" and digest not in trusted:
                 ignored = sorted(k for k in layer if k not in SAFE_COMMITTED_KEYS)
                 for k in ignored:
                     layer.pop(k)
@@ -311,7 +320,7 @@ class Repo(object):
                 i += 1
             if xy == "??" and any(path == n or path.startswith(n + "/") for n in nested):
                 continue
-            keep.append("%s %s" % (xy, path))
+            keep.append(clean("%s %s" % (xy, path)))
         return "\n".join(keep)
 
     def base_names(self, cfg):
@@ -554,7 +563,7 @@ def snippet_at(repo, sha, path, line):
     content = repo.git(["show", "%s:%s" % (sha, path)], check=False)
     lines = content.split("\n")
     if 1 <= line <= len(lines):
-        return lines[line - 1].strip()
+        return clean(lines[line - 1].strip())
     return ""
 
 
@@ -731,7 +740,7 @@ def build_prompt(repo, cfg, branch, sha, reviewer, where, limit=None):
         parts.append("\n".join(lines))
 
     parts.append(PROMPT_OUTPUT)
-    return "\n".join(parts)
+    return clean("\n".join(parts))
 
 
 # --------------------------------------------------------------------------
@@ -758,6 +767,15 @@ def request_review(repo, cfg, branch, sha, reviewers=None):
                              stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
                              start_new_session=True)
     return rid
+
+
+def substitute(cmd, values):
+    """Replace {name} placeholders with shell-quoted values. A placeholder already wrapped in quotes
+    ("{x}" or '{x}') is treated like the bare form, so both styles get a single correct quoting."""
+    for k, v in values.items():
+        bare = "{%s}" % k
+        cmd = cmd.replace('"%s"' % bare, bare).replace("'%s'" % bare, bare).replace(bare, shlex.quote(v))
+    return cmd
 
 
 def run_reviewer(repo, rid, name):
@@ -791,15 +809,14 @@ def run_reviewer(repo, rid, name):
         prompt_file = os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name))
         with open(prompt_file, "w") as f:
             f.write(prompt)
-        cmd = (rcfg["cmd"].replace("{out}", shlex.quote(out_path)).replace("{worktree}", shlex.quote(wt))
-               .replace("{prompt_file}", shlex.quote(prompt_file)))
+        cmd = substitute(rcfg["cmd"], {"out": out_path, "worktree": wt, "prompt_file": prompt_file})
         env = dict(os.environ, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"])
         env.pop("CLAUDECODE", None)
         timeout = int(rcfg.get("timeout", cfg.get("reviewer_timeout", 1200)))
         print("[revq] %s: running in %s: %s" % (name, wt, cmd), flush=True)
         p = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=wt, env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                             start_new_session=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                             errors="replace", start_new_session=True)
         try:
             stdout, stderr = p.communicate(prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -810,7 +827,7 @@ def run_reviewer(repo, rid, name):
             name, p.returncode, stderr, stdout), flush=True)
         text = stdout
         if "{out}" in rcfg["cmd"]:
-            with open(out_path) as f:
+            with open(out_path, encoding="utf-8", errors="replace") as f:
                 text = f.read() or stdout
         if p.returncode != 0 and not text.strip():
             tail = " | ".join(l.strip() for l in stderr.strip().splitlines()[-3:])
@@ -1420,6 +1437,9 @@ def hook_entry(command):
 
 
 def install_claude_hook(path, command, backup=False):
+    """Add the Stop hook unless a revq gate hook exists. An entry exactly as an older revq setup wrote
+    it with an unquoted executable path is repaired in place. Returns the entry added or repaired,
+    or None if nothing changed."""
     data = {}
     if os.path.exists(path):
         with open(path) as f:
@@ -1428,22 +1448,34 @@ def install_claude_hook(path, command, backup=False):
             except ValueError:
                 die("%s is not valid JSON; add the Stop hook by hand" % path)
     stop = data.setdefault("hooks", {}).setdefault("Stop", [])
+    entry = hook_entry(command)
+    legacy = hook_entry(self_path())  # pre-0.3 setup did not quote the path
+    result = None
     for group in stop:
-        for h in group.get("hooks", []):
+        hs = group.get("hooks", [])
+        for i, h in enumerate(hs):
+            if h == legacy and legacy != entry:
+                hs[i] = result = entry
+                break
             if "revq" in h.get("command", "") and " gate" in h.get("command", ""):
-                return False
-    stop.append({"hooks": [hook_entry(command)]})
+                return None
+        if result:
+            break
+    if not result:
+        stop.append({"hooks": [entry]})
+        result = entry
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if backup:
         backup_once(path)
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    return True
+    return result
 
 
-def remove_claude_hook(path, command):
-    """Remove only Stop hook entries whose command is exactly `command`."""
+def remove_claude_hook(path, entry):
+    """Remove at most one Stop hook entry, and only one exactly equal to `entry` (searching from the
+    end, where setup appends)."""
     if not os.path.exists(path):
         return False
     with open(path) as f:
@@ -1455,15 +1487,14 @@ def remove_claude_hook(path, command):
     if not stop:
         return False
     changed = False
-    for group in list(stop):
+    for group in reversed(list(stop)):
         hs = group.get("hooks", [])
-        keep = [h for h in hs if h.get("command") != command]
-        if len(keep) != len(hs):
-            changed = True
-            if keep:
-                group["hooks"] = keep
-            else:
+        if entry in hs:
+            hs.remove(entry)
+            if not hs:
                 stop.remove(group)
+            changed = True
+            break
     if not changed:
         return False
     if not stop:
@@ -1548,23 +1579,14 @@ def write_install_record(rec):
 
 
 def setup_claude_hook(settings, cmd):
-    """Install the Stop hook and record exactly what was added, so uninstall removes only that.
-    An existing entry identical to what setup writes is adopted (earlier versions kept no record)."""
-    rec = read_install_record()
-    entry = hook_entry(cmd)
-    existing = []
-    if os.path.exists(settings):
-        try:
-            with open(settings) as f:
-                data = json.load(f)
-            existing = [h for g in data.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])]
-        except ValueError:
-            pass
+    """Install the Stop hook and record exactly the entry setup added (or repaired), so uninstall
+    removes that and nothing else. Hooks setup did not write are never recorded."""
     added = install_claude_hook(settings, cmd, backup=True)
-    if added or entry in existing:
-        rec["claude_hook"] = {"settings": settings, "command": entry["command"]}
+    if added:
+        rec = read_install_record()
+        rec["claude_hook"] = {"settings": settings, "entry": added}
         write_install_record(rec)
-    return added
+    return bool(added)
 
 
 def uninstall_claude_hook():
@@ -1572,7 +1594,8 @@ def uninstall_claude_hook():
     h = rec.pop("claude_hook", None)
     if not h:
         return False
-    changed = remove_claude_hook(h["settings"], h["command"])
+    entry = h.get("entry") or {"type": "command", "command": h["command"], "timeout": 1800}  # 0.2 record
+    changed = remove_claude_hook(h["settings"], entry)
     write_install_record(rec)
     return changed
 
@@ -1670,7 +1693,7 @@ def cmd_config(a):
         print("  %-10s %s%s" % (label_, path, "" if os.path.exists(path) else "  (none)"))
     print("Effective:")
     for k in sorted(cfg):
-        if k in ("reviewer", "_sources"):
+        if k == "reviewer" or k.startswith("_"):
             continue
         print("  %s = %s" % (k, json.dumps(cfg[k])))
     for r in cfg["reviewer"]:
@@ -1688,13 +1711,12 @@ def cmd_trust(a):
     path = os.path.join(repo.root, ".revq.toml")
     if not os.path.exists(path):
         die("no committed .revq.toml in this checkout")
-    h = file_hash(path)
+    text, h = read_hashed(path)
     if a.revoke:
         repo.append({"type": "repo.untrusted", "hash": h})
         print("No longer trusting this version of %s." % path)
         return 0
-    with open(path) as f:
-        layer = parse_toml(f.read(), where=path)
+    layer = parse_toml(text, where=path)
     risky = dict((k, v) for k, v in layer.items() if k not in SAFE_COMMITTED_KEYS)
     repo.append({"type": "repo.trusted", "hash": h})
     print("Trusted this exact version of %s (sha256 %s)." % (path, h[:12]))
@@ -1719,10 +1741,11 @@ def cmd_init(a):
     def note(changed, what):
         done.append(("updated " if changed else "unchanged ") + what)
 
-    wrote = write_if_missing(os.path.join(root, ".revq.toml"), default_toml())
+    toml_text = default_toml()
+    wrote = write_if_missing(os.path.join(root, ".revq.toml"), toml_text)
     note(wrote, ".revq.toml")
-    if wrote:  # you wrote it, so you trust it
-        repo.append({"type": "repo.trusted", "hash": file_hash(os.path.join(root, ".revq.toml"))})
+    if wrote:  # you wrote it, so you trust exactly what was written
+        repo.append({"type": "repo.trusted", "hash": hashlib.sha256(toml_text.encode("utf-8")).hexdigest()})
     note(write_if_missing(os.path.join(root, ".revq", "review.md"), REVIEW_MD), ".revq/review.md")
     note(upsert_block(os.path.join(root, "AGENTS.md"), AGENTS_BLOCK), "AGENTS.md")
 
@@ -1742,7 +1765,7 @@ def cmd_init(a):
         settings = os.path.join(root, ".claude", "settings.local.json" if a.local else "settings.json")
         # Committed config must not contain this machine's path; local settings may.
         hook_cmd = cmd if a.local else "revq"
-        note(install_claude_hook(settings, hook_cmd), os.path.relpath(settings, root) + " (Stop hook)")
+        note(bool(install_claude_hook(settings, hook_cmd)), os.path.relpath(settings, root) + " (Stop hook)")
 
     for d in [".claude/skills/revq", ".agents/skills/revq"]:
         note(write_if_missing(os.path.join(root, d, "SKILL.md"), SKILL_MD), d + "/SKILL.md")

@@ -112,7 +112,7 @@ prompt_extra = "Shell commands are disabled for you: rely on the diff included b
 
 agy's headless mode doesn't read stdin, and Linux limits how long a single command-line argument can be, so agy reads the prompt from the file revq saves (`{prompt_file}`). In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
 
-A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. Placeholders, substituted already shell-quoted:
+A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. Placeholders, substituted already shell-quoted. Bare `{x}`, `"{x}"` and `'{x}'` all work:
 - `{prompt_file}`: the saved prompt, for CLIs that can't read stdin.
 - `{out}`: a file to read the answer from; without it, stdout is used.
 - `{worktree}`: the reviewer's worktree.
@@ -150,12 +150,15 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 34 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces. They cover:
+- 41 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
   - the gate failing open;
-  - committed config not being trusted by default, uninstall removing only what setup added, and the fallback config reader.
+  - committed config not being trusted by default;
+  - uninstall removing only the exact entry setup added, and repairing hooks from older versions;
+  - filenames that aren't valid UTF-8;
+  - the fallback config reader.
 - Real reviews with **Codex** (codex-cli 0.172) and **agy** (1.5.27). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
 
 Not yet verified:

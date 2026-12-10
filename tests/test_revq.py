@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,7 +36,7 @@ cmd = '{py} {fake} > {{out}}'
 
 class RepoCase(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="revq test ")  # space on purpose
+        self.dir = tempfile.mkdtemp(prefix="revq test's ")  # space and apostrophe on purpose
         self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         for k in ("REVQ_REVIEWER", "CLAUDECODE"):
@@ -341,6 +342,31 @@ class TestPersonalAndWorkspaces(RepoCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("(pf,", r.stderr)
 
+    def test_quoted_placeholders_with_spaces_and_apostrophes(self):
+        with open(self.store("config.toml"), "w") as f:
+            f.write("wait_timeout = 60\n[[reviewer]]\nname = \"q\"\n"
+                    "cmd = 'cd \"{worktree}\" && cat \"{prompt_file}\" | %s %s > \"{out}\"'\n" % (sys.executable, FAKE))
+        self.assertIn("'", self.dir)
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 2, r.stderr + open(self.store("runs", "R1-q.log")).read())
+
+    def test_undecodable_filename_still_blocks(self):
+        try:
+            with open(os.path.join(self.dir.encode(), b"bad\xff.txt"), "w") as f:
+                f.write("x")
+        except OSError:
+            self.skipTest("filesystem rejects non-UTF-8 names (e.g. APFS); covered by test_dirty_decodes_losslessly")
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("uncommitted", r.stderr)
+
+    def test_config_hides_internal_keys(self):
+        self.assertNotIn("_untrusted", self.revq("config").stdout)
+
     def test_gate_leaves_no_trace_when_not_enabled(self):
         shutil.rmtree(self.store())
         self.assertEqual(self.hook_gate().returncode, 0)
@@ -458,18 +484,73 @@ class TestSetup(RepoCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_adopts_identical_hook_from_older_setup(self):
+    def test_never_claims_an_identical_hook_it_did_not_add(self):
         claude = os.path.join(self.home, ".claude")
         os.makedirs(claude)
-        cmd = revq_mod.revq_command()
+        mine = revq_mod.hook_entry(revq_mod.revq_command())
         with open(os.path.join(claude, "settings.json"), "w") as f:
-            json.dump({"hooks": {"Stop": [{"hooks": [revq_mod.hook_entry(cmd)]}]}}, f)
+            json.dump({"hooks": {"Stop": [{"hooks": [mine]}]}}, f)
         self.revq("setup")
         self.revq("setup", "--uninstall")
-        self.assertNotIn("hooks", json.load(open(os.path.join(claude, "settings.json"))))
+        self.assertEqual(json.load(open(os.path.join(claude, "settings.json")))["hooks"]["Stop"][0]["hooks"], [mine])
+
+    def test_uninstall_removes_at_most_its_own_entry(self):
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        self.revq("setup")
+        path = os.path.join(claude, "settings.json")
+        settings = json.load(open(path))
+        ours = settings["hooks"]["Stop"][0]["hooks"][0]
+        theirs = dict(ours, timeout=60)
+        settings["hooks"]["Stop"].append({"hooks": [theirs]})
+        json.dump(settings, open(path, "w"))
+        self.revq("setup", "--uninstall")
+        self.assertEqual(json.load(open(path))["hooks"]["Stop"], [{"hooks": [theirs]}])
+
+    def test_setup_repairs_old_unquoted_hook(self):
+        bindir = os.path.join(self.home, "my tools")
+        os.makedirs(bindir)
+        exe = os.path.join(bindir, "revq")
+        shutil.copy(REVQ, exe)
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        path = os.path.join(claude, "settings.json")
+        exe_real = os.path.realpath(exe)
+        old = {"type": "command", "command": exe_real + " gate", "timeout": 1800}  # as 0.2 wrote it
+        json.dump({"hooks": {"Stop": [{"hooks": [old]}]}}, open(path, "w"))
+        env = dict(self.env, PATH="/usr/bin:/bin")
+        subprocess.run([sys.executable, exe, "setup"], env=env, check=True, stdout=subprocess.DEVNULL)
+        hooks = json.load(open(path))["hooks"]["Stop"]
+        self.assertEqual(len(hooks), 1)
+        cmd = hooks[0]["hooks"][0]["command"]
+        self.assertEqual(cmd, shlex.quote(exe_real) + " gate")
+        r = subprocess.run(["/bin/sh", "-c", cmd], env=env, cwd=self.dir, universal_newlines=True,
+                           input=json.dumps({"hook_event_name": "Stop", "cwd": self.dir}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        subprocess.run([sys.executable, exe, "setup", "--uninstall"], env=env, check=True, stdout=subprocess.DEVNULL)
+        self.assertNotIn("hooks", json.load(open(path)))
 
 
 class TestParsing(unittest.TestCase):
+    def test_dirty_decodes_losslessly(self):
+        class FakeRepo(revq_mod.Repo):
+            def __init__(self):
+                self.root = "/r"
+
+            def worktree_paths(self):
+                return ["/r", "/r/nested/w\xf6rk"]
+
+            def git(self, args, check=True):
+                return "?? bad\udcff.txt\0?? nested/w\xf6rk/\0R  new.py\0old.py\0"
+
+        self.assertEqual(FakeRepo().dirty(), "?? bad\\xff.txt\nR  new.py")
+
+    def test_substitute_handles_both_quoting_styles(self):
+        v = {"worktree": "/a b/it's"}
+        self.assertEqual(revq_mod.substitute('cd "{worktree}"', v), revq_mod.substitute("cd {worktree}", v))
+        self.assertEqual(revq_mod.substitute("cd '{worktree}'", v), "cd " + shlex.quote("/a b/it's"))
+
     def test_extract_last_fenced_block(self):
         t = 'x\n```json\n{"findings": [1]}\n```\nmore\n```json\n{"findings": [], "summary": "s"}\n```'
         self.assertEqual(revq_mod.extract_payload(t)["summary"], "s")
