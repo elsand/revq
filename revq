@@ -1,0 +1,1417 @@
+#!/usr/bin/env python3
+"""revq: a local, harness-agnostic review queue for coding agents.
+
+Reviewers (any CLI agent) record findings against commits; the implementing
+agent is held at its "stop" until blocking findings are resolved. All state is
+an append-only JSONL event log inside the repository's git common dir, so it is
+never committed or pushed and is shared by all worktrees.
+
+Run `revq guide` for the agent-facing protocol, `revq --help` for commands.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+
+VERSION = "0.1.0"
+SEVERITIES = ["blocker", "major", "minor", "nit"]
+RESOLUTIONS = ["fixed", "wontfix", "duplicate"]
+
+DEFAULT_CONFIG = {
+    "max_rounds": 3,
+    "block_on": ["blocker", "major"],
+    "wait_timeout": 1500,
+    "reviewer_timeout": 1200,
+    "max_diff_chars": 150000,
+    "base": "",
+    "reviewer": [],
+}
+
+# --------------------------------------------------------------------------
+# small utilities
+
+
+def die(msg, code=2):
+    sys.stderr.write("revq: %s\n" % msg)
+    sys.exit(code)
+
+
+def now():
+    return time.time()
+
+
+def git(args, cwd=None, check=True):
+    p = subprocess.run(["git"] + args, cwd=cwd, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True)
+    if check and p.returncode != 0:
+        raise RuntimeError("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout.rstrip("\n")
+
+
+def git_ok(args, cwd=None):
+    return subprocess.run(["git"] + args, cwd=cwd, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def short(sha):
+    return (sha or "")[:8]
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def self_path():
+    return os.path.realpath(__file__)
+
+
+def revq_command():
+    """How hooks and docs should invoke revq: bare name if on PATH, else absolute."""
+    found = shutil.which("revq")
+    if found and os.path.realpath(found) == self_path():
+        return "revq"
+    return self_path()
+
+
+# --------------------------------------------------------------------------
+# config (.revq.toml; tomllib when available, else a small subset parser)
+
+
+def _strip_comment(line):
+    out, quote = [], None
+    for ch in line:
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _toml_value(v):
+    if v.startswith("'") and v.endswith("'"):
+        return v[1:-1]
+    if v in ("true", "false"):
+        return v == "true"
+    try:
+        return json.loads(v)
+    except ValueError:
+        pass
+    try:
+        return float(v) if "." in v else int(v)
+    except ValueError:
+        raise ValueError("unsupported TOML value: %s" % v)
+
+
+def parse_toml(text):
+    try:
+        import tomllib  # Python 3.11+
+        return tomllib.loads(text)
+    except ImportError:
+        pass
+    root, cur = {}, None
+    cur = root
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = _strip_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            tbl = {}
+            root.setdefault(line[2:-2].strip(), []).append(tbl)
+            cur = tbl
+        elif line.startswith("[") and line.endswith("]"):
+            cur = root.setdefault(line[1:-1].strip(), {})
+        elif "=" in line:
+            k, _, v = line.partition("=")
+            try:
+                cur[k.strip()] = _toml_value(v.strip())
+            except ValueError as e:
+                die(".revq.toml line %d: %s (single-line values only on Python < 3.11)" % (n, e))
+        else:
+            die(".revq.toml line %d: cannot parse: %s" % (n, raw))
+    return root
+
+
+def load_config(root):
+    cfg = dict(DEFAULT_CONFIG)
+    path = os.path.join(root, ".revq.toml")
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg.update(parse_toml(f.read()))
+    for r in cfg.get("reviewer", []):
+        if "name" not in r or "cmd" not in r:
+            die(".revq.toml: every [[reviewer]] needs name and cmd")
+    cfg["reviewer"] = [r for r in cfg.get("reviewer", []) if r.get("enabled", True)]
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# repository + event store
+
+
+class Repo(object):
+    def __init__(self, cwd=None):
+        cwd = cwd or os.getcwd()
+        if not git_ok(["rev-parse", "--git-dir"], cwd=cwd):
+            raise NotARepo()
+        self.root = git(["rev-parse", "--show-toplevel"], cwd=cwd)
+        common = git(["rev-parse", "--git-common-dir"], cwd=cwd)
+        if not os.path.isabs(common):
+            common = os.path.normpath(os.path.join(cwd, common))
+        self.store = os.path.join(common, "revq")
+        os.makedirs(os.path.join(self.store, "runs"), exist_ok=True)
+        self.events_path = os.path.join(self.store, "events.jsonl")
+        self.lock_path = os.path.join(self.store, "lock")
+
+    def git(self, args, check=True):
+        return git(args, cwd=self.root, check=check)
+
+    def head(self):
+        return self.git(["rev-parse", "HEAD"])
+
+    def branch(self):
+        b = self.git(["symbolic-ref", "--quiet", "--short", "HEAD"], check=False)
+        return b or None
+
+    def resolve(self, rev):
+        return self.git(["rev-parse", "--verify", rev + "^{commit}"])
+
+    def dirty(self):
+        return self.git(["status", "--porcelain"])
+
+    def base_ref(self, cfg):
+        cands = [cfg.get("base")] if cfg.get("base") else []
+        sym = self.git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], check=False)
+        if sym:
+            cands.append(sym)
+        cands += ["origin/main", "origin/master", "main", "master"]
+        for c in cands:
+            if c and git_ok(["rev-parse", "--verify", "--quiet", c + "^{commit}"], cwd=self.root):
+                return c
+        return None
+
+    @contextmanager
+    def locked(self):
+        with open(self.lock_path, "a") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+    def append(self, ev):
+        """Append one event. Caller should hold the lock if it allocated ids."""
+        ev = dict(ev)
+        ev.setdefault("ts", now())
+        ev.setdefault("by", os.environ.get("REVQ_ACTOR") or default_actor())
+        line = json.dumps(ev, sort_keys=True) + "\n"
+        with open(self.events_path, "a") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        return ev
+
+    def events(self):
+        if not os.path.exists(self.events_path):
+            return []
+        out = []
+        with open(self.events_path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass  # tolerate a torn final line
+        return out
+
+    def state(self):
+        return State(self.events())
+
+
+class NotARepo(Exception):
+    pass
+
+
+def default_actor():
+    if os.environ.get("REVQ_REVIEWER"):
+        return "reviewer:" + os.environ["REVQ_REVIEWER"]
+    if os.environ.get("CLAUDECODE"):
+        return "claude-code"
+    return "agent"
+
+
+class State(object):
+    """Current state, rebuilt by replaying the event log."""
+
+    def __init__(self, events):
+        self.findings = {}
+        self.reviews = {}
+        self.enabled = {}
+        self.enabled_ts = {}
+        for ev in events:
+            getattr(self, "_on_" + ev.get("type", "").replace(".", "_"), lambda e: None)(ev)
+
+    # events
+    def _on_branch_enabled(self, ev):
+        self.enabled[ev["branch"]] = True
+        self.enabled_ts[ev["branch"]] = ev["ts"]
+
+    def _on_branch_disabled(self, ev):
+        self.enabled[ev["branch"]] = False
+
+    def _on_review_requested(self, ev):
+        r = dict(ev)
+        r["runs"] = dict((name, {"state": "queued"}) for name in ev.get("reviewers", []))
+        self.reviews[ev["rid"]] = r
+
+    def _on_review_started(self, ev):
+        r = self.reviews.get(ev["rid"])
+        if r:
+            r["runs"].setdefault(ev["reviewer"], {}).update(state="running", pid=ev.get("pid"), started=ev["ts"])
+
+    def _on_review_completed(self, ev):
+        r = self.reviews.get(ev["rid"])
+        if r:
+            r["runs"].setdefault(ev["reviewer"], {}).update(
+                state="done" if ev.get("ok") else "failed", error=ev.get("error"),
+                added=ev.get("added", []), summary=ev.get("summary", ""), finished=ev["ts"])
+
+    def _on_finding_created(self, ev):
+        f = dict(ev)
+        f["status"] = "open"
+        f["history"] = []
+        self.findings[ev["fid"]] = f
+
+    def _on_finding_resolved(self, ev):
+        f = self.findings.get(ev["fid"])
+        if f:
+            f["status"] = ev["resolution"]
+            f["resolution"] = ev
+            f["history"].append(ev)
+
+    def _on_finding_reopened(self, ev):
+        f = self.findings.get(ev["fid"])
+        if f:
+            f["status"] = "open"
+            f["history"].append(ev)
+
+    def _on_comment(self, ev):
+        f = self.findings.get(ev["fid"])
+        if f:
+            f["history"].append(ev)
+
+    # queries
+    def next_id(self, prefix, coll):
+        n = 0
+        for k in coll:
+            try:
+                n = max(n, int(k[1:]))
+            except ValueError:
+                pass
+        return "%s%d" % (prefix, n + 1)
+
+    def branch_findings(self, branch, statuses=None):
+        out = [f for f in self.findings.values() if f.get("branch") == branch]
+        if statuses:
+            out = [f for f in out if f["status"] in statuses]
+        return sorted(out, key=lambda f: (SEVERITIES.index(f.get("severity", "nit")), int(f["fid"][1:])))
+
+    def branch_reviews(self, branch, since_enable=True):
+        t0 = self.enabled_ts.get(branch, 0) if since_enable else 0
+        rs = [r for r in self.reviews.values() if r.get("branch") == branch and r["ts"] >= t0]
+        return sorted(rs, key=lambda r: r["ts"])
+
+    def review_done(self, r):
+        return all(run.get("state") in ("done", "failed") for run in r["runs"].values())
+
+    def last_reviewed_sha(self, branch, reviewer=None, before_sha=None):
+        best = None
+        for r in self.branch_reviews(branch, since_enable=False):
+            if r["sha"] == before_sha:
+                continue
+            runs = r["runs"]
+            if reviewer:
+                if runs.get(reviewer, {}).get("state") != "done":
+                    continue
+            elif not any(x.get("state") == "done" for x in runs.values()):
+                continue
+            best = r["sha"]
+        return best
+
+
+# --------------------------------------------------------------------------
+# finding parsing + recording
+
+
+FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S)
+
+
+def extract_payload(text):
+    """Find the reviewer's JSON result: last fenced json block, else last JSON
+    object containing "findings" or "verdicts"."""
+    def ok(obj):
+        return isinstance(obj, dict) and ("findings" in obj or "verdicts" in obj)
+
+    for block in reversed(FENCE_RE.findall(text)):
+        try:
+            obj = json.loads(block)
+        except ValueError:
+            continue
+        if ok(obj):
+            return obj
+        if isinstance(obj, list):
+            return {"findings": obj}
+    dec = json.JSONDecoder()
+    for m in reversed([m.start() for m in re.finditer(r"\{", text)]):
+        try:
+            obj, _ = dec.raw_decode(text[m:])
+        except ValueError:
+            continue
+        if ok(obj):
+            return obj
+    raise ValueError("no JSON result with \"findings\" found in reviewer output")
+
+
+def snippet_at(repo, sha, path, line):
+    if not path or not line:
+        return ""
+    content = repo.git(["show", "%s:%s" % (sha, path)], check=False)
+    lines = content.split("\n")
+    if 1 <= line <= len(lines):
+        return lines[line - 1].strip()
+    return ""
+
+
+def norm(s):
+    return re.sub(r"\W+", " ", (s or "").lower()).strip()
+
+
+def record_result(repo, payload, reviewer, branch, sha, rid=None):
+    """Turn a reviewer payload into events. Returns (added_ids, verdict_count, skipped)."""
+    added, skipped, nverdicts = [], [], 0
+    with repo.locked():
+        st = repo.state()
+        # Verdicts first, so a reopened finding absorbs a re-report of the same issue.
+        for v in payload.get("verdicts") or []:
+            if not isinstance(v, dict):
+                continue
+            f = st.findings.get(v.get("id") or v.get("fid") or "")
+            verdict = str(v.get("verdict") or v.get("status") or "").lower()
+            note = str(v.get("note", "") or "")
+            if not f or f.get("branch") != branch:
+                continue
+            nverdicts += 1
+            if verdict in ("not_fixed", "dispute", "reopen") and f["status"] != "open":
+                ev = repo.append({"type": "finding.reopened", "fid": f["fid"], "sha": sha, "note": note,
+                                  "verdict": verdict, "by": "reviewer:" + reviewer})
+                st._on_finding_reopened(ev)
+            elif note:
+                repo.append({"type": "comment", "fid": f["fid"], "text": "[%s] %s" % (verdict or "note", note),
+                             "by": "reviewer:" + reviewer})
+        open_keys = set((f.get("file"), norm(f.get("title"))) for f in st.branch_findings(branch, ["open"]))
+        for raw in payload.get("findings") or []:
+            if not isinstance(raw, dict) or not raw.get("title"):
+                skipped.append(raw)
+                continue
+            sev = str(raw.get("severity", "minor")).lower()
+            if sev not in SEVERITIES:
+                sev = "minor"
+            path = raw.get("file") or raw.get("path") or ""
+            try:
+                line = int(raw.get("line") or 0)
+            except (TypeError, ValueError):
+                line = 0
+            key = (path, norm(raw.get("title")))
+            if key in open_keys:
+                skipped.append(raw)
+                continue
+            open_keys.add(key)
+            fid = st.next_id("F", st.findings)
+            ev = repo.append({
+                "type": "finding.created", "fid": fid, "rid": rid, "branch": branch, "sha": sha,
+                "reviewer": reviewer, "file": path, "line": line,
+                "end_line": raw.get("end_line"), "severity": sev,
+                "title": str(raw.get("title")).strip(), "body": str(raw.get("body", "")).strip(),
+                "suggestion": str(raw.get("suggestion", "") or "").strip(),
+                "snippet": snippet_at(repo, sha, path, line),
+                "by": "reviewer:" + reviewer,
+            })
+            st._on_finding_created(ev)
+            added.append(fid)
+    return added, nverdicts, skipped
+
+
+# --------------------------------------------------------------------------
+# review prompt
+
+
+PROMPT_HEAD = """You are a code reviewer in a local review loop. Another coding agent implemented the \
+changes below; your findings are sent back to it automatically, and it must fix them or justify \
+not fixing them. A human reads the final outcome.
+
+Repository: {repo}
+Branch: {branch}
+Commit under review: {sha}
+{where}
+
+Rules:
+- Do NOT modify files, commit, push, or run `revq` yourself. Read files and use read-only git \
+commands (git diff, git show, git log, git blame) as needed.
+- Report real problems: bugs, wrong behavior, security issues, data loss, races, broken error \
+handling, missing tests for risky logic, and violations of the repository rules below.
+- Prefer a few high-confidence findings over many speculative ones. Skip pure style preferences. \
+An empty list is a fine answer.
+- Each finding must be specific and actionable, with a file path relative to the repository root \
+and a line number in the commit under review.
+- Severity: blocker = must not merge (crash, data loss, security hole); major = wrong behavior in a \
+realistic case; minor = edge case or maintainability issue worth fixing; nit = cosmetic.
+"""
+
+PROMPT_OUTPUT = """## Output
+
+Think and investigate as much as you need, then END your answer with exactly one fenced json block \
+in this shape (no other json blocks after it):
+
+```json
+{
+  "summary": "one or two sentences on the change and its overall quality",
+  "findings": [
+    {"file": "src/example.py", "line": 42, "end_line": 45, "severity": "major",
+     "title": "short statement of the defect",
+     "body": "what goes wrong, in which scenario, and why",
+     "suggestion": "how to fix it (optional)"}
+  ],
+  "verdicts": [
+    {"id": "F3", "verdict": "confirmed_fixed", "note": "optional"}
+  ]
+}
+```
+
+`verdicts` is only for previously reported findings listed above. Use one of: confirmed_fixed, \
+not_fixed (the claimed fix does not work; say why), accept_wontfix, dispute (you reject the \
+implementer's wontfix/duplicate reasoning; say why). Do not repeat a still-open finding as a new one.
+"""
+
+
+def capped(text, limit, what):
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n\n[... %s truncated at %d chars; inspect the rest with git ...]\n" % (what, limit)
+
+
+def build_prompt(repo, cfg, branch, sha, reviewer, where):
+    st = repo.state()
+    base_ref = repo.base_ref(cfg)
+    base = repo.git(["merge-base", base_ref, sha], check=False) if base_ref else ""
+    if not base or base == sha:
+        base = repo.git(["rev-parse", "--verify", "--quiet", sha + "~1"], check=False)
+    limit = int(cfg.get("max_diff_chars", 150000))
+    parts = [PROMPT_HEAD.format(repo=os.path.basename(repo.root), branch=branch or "(detached)",
+                                sha=sha, where=where)]
+
+    rules_path = os.path.join(repo.root, ".revq", "review.md")
+    if os.path.exists(rules_path):
+        with open(rules_path) as f:
+            rules = f.read().strip()
+        if rules:
+            parts.append("## Repository review rules\n\n" + rules + "\n")
+
+    parts.append("## What to review\n")
+    if base:
+        log = repo.git(["log", "--oneline", "--no-decorate", "%s..%s" % (base, sha)], check=False)
+        stat = repo.git(["diff", "--stat", base, sha], check=False)
+        diff = repo.git(["diff", base, sha], check=False)
+        label = base_ref or "parent"
+        parts.append("All changes on this branch relative to %s (`git diff %s %s`).\n\nCommits:\n```\n%s\n```\n\n"
+                     "```\n%s\n```\n\n```diff\n%s\n```\n" % (label, short(base), short(sha), log, stat,
+                                                              capped(diff, limit, "diff")))
+    else:
+        parts.append("This is the root commit; review the files in the working directory.\n")
+
+    prev = st.last_reviewed_sha(branch, reviewer, before_sha=sha) if branch else None
+    if prev and prev != sha and git_ok(["merge-base", "--is-ancestor", prev, sha], cwd=repo.root):
+        inc = repo.git(["diff", prev, sha], check=False)
+        parts.append("### Changes since your previous review (%s..%s)\n\nThese are mostly the implementer's "
+                     "responses to findings. Check that each claimed fix works and did not break anything.\n\n"
+                     "```diff\n%s\n```\n" % (short(prev), short(sha), capped(inc, limit // 2, "incremental diff")))
+
+    known = st.branch_findings(branch) if branch else []
+    if known:
+        lines = ["## Previously reported findings on this branch\n"]
+        for f in known:
+            lines.append("- %s [%s, %s] %s:%s %s (by %s)" % (
+                f["fid"], f["status"], f["severity"], f.get("file"), f.get("line"), f["title"], f["reviewer"]))
+            res = f.get("resolution")
+            if res and f["status"] != "open":
+                extra = res.get("note") or ""
+                if res.get("dup_of"):
+                    extra = ("duplicate of %s. " % res["dup_of"]) + extra
+                if res.get("sha"):
+                    extra = ("in %s. " % short(res["sha"])) + extra
+                lines.append("    implementer: %s %s" % (f["status"], extra.strip()))
+            for h in f["history"]:
+                if h.get("type") == "comment":
+                    lines.append("    comment (%s): %s" % (h.get("by"), h.get("text")))
+        lines.append("\nGive a verdict for each finding marked fixed, wontfix or duplicate (especially your own). "
+                     "Do not re-report open findings.\n")
+        parts.append("\n".join(lines))
+
+    parts.append(PROMPT_OUTPUT)
+    return "\n".join(parts)
+
+
+# --------------------------------------------------------------------------
+# requesting and running reviews
+
+
+def request_review(repo, cfg, branch, sha, reviewers=None):
+    names = [r["name"] for r in cfg["reviewer"]]
+    if reviewers:
+        unknown = [n for n in reviewers if n not in names]
+        if unknown:
+            die("unknown reviewer(s): %s (configured: %s)" % (", ".join(unknown), ", ".join(names) or "none"))
+        names = reviewers
+    if not names:
+        die("no reviewers configured; add [[reviewer]] entries to .revq.toml (see `revq init`)")
+    with repo.locked():
+        st = repo.state()
+        rid = st.next_id("R", st.reviews)
+        repo.append({"type": "review.requested", "rid": rid, "branch": branch, "sha": sha, "reviewers": names})
+    for name in names:
+        log = os.path.join(repo.store, "runs", "%s-%s.log" % (rid, name))
+        with open(log, "w") as lf:
+            subprocess.Popen([sys.executable, self_path(), "_run", rid, name], cwd=repo.root,
+                             stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    return rid
+
+
+def run_reviewer(repo, rid, name):
+    """Internal: executed in the background by request_review."""
+    cfg = load_config(repo.root)
+    st = repo.state()
+    r = st.reviews.get(rid)
+    rcfg = next((x for x in cfg["reviewer"] if x["name"] == name), None)
+    if not r or not rcfg:
+        repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": False,
+                     "error": "unknown review or reviewer"})
+        return 1
+    wt = os.path.join(repo.store, "wt", "%s-%s" % (rid, name))
+    repo.append({"type": "review.started", "rid": rid, "reviewer": name, "pid": os.getpid(), "worktree": wt})
+    out_fd, out_path = tempfile.mkstemp(prefix="revq-%s-%s-" % (rid, name), suffix=".txt")
+    os.close(out_fd)
+    try:
+        if os.path.exists(wt):
+            repo.git(["worktree", "remove", "--force", wt], check=False)
+        for attempt in range(5):
+            if git_ok(["worktree", "add", "--detach", "--quiet", wt, r["sha"]], cwd=repo.root):
+                break
+            time.sleep(0.5 + attempt)
+        else:
+            raise RuntimeError("could not create worktree at %s" % wt)
+
+        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name,
+                              "Your working directory is a snapshot of that commit.")
+        with open(os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name)), "w") as f:
+            f.write(prompt)
+        cmd = rcfg["cmd"].replace("{out}", out_path).replace("{worktree}", wt)
+        env = dict(os.environ, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"])
+        env.pop("CLAUDECODE", None)
+        timeout = int(rcfg.get("timeout", cfg.get("reviewer_timeout", 1200)))
+        print("[revq] %s: running in %s: %s" % (name, wt, cmd), flush=True)
+        p = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=wt, env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                             start_new_session=True)
+        try:
+            stdout, stderr = p.communicate(prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            raise RuntimeError("reviewer timed out after %ds" % timeout)
+        print("[revq] %s: exit %d\n----- stderr -----\n%s\n----- stdout -----\n%s" % (
+            name, p.returncode, stderr, stdout), flush=True)
+        text = stdout
+        if "{out}" in rcfg["cmd"]:
+            with open(out_path) as f:
+                text = f.read() or stdout
+        if p.returncode != 0 and not text.strip():
+            tail = " | ".join(l.strip() for l in stderr.strip().splitlines()[-3:])
+            raise RuntimeError("reviewer exited %d with no output%s" % (p.returncode, (": " + tail[:400]) if tail else ""))
+        payload = extract_payload(text)
+        added, nv, skipped = record_result(repo, payload, name, r["branch"], r["sha"], rid)
+        repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": True, "added": added,
+                     "verdicts": nv, "skipped": len(skipped), "summary": str(payload.get("summary", ""))[:2000]})
+        return 0
+    except Exception as e:  # noqa: BLE001 - record any failure so waiters don't hang
+        print("[revq] %s: error: %s" % (name, e), flush=True)
+        repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": False, "error": str(e)})
+        return 1
+    finally:
+        repo.git(["worktree", "remove", "--force", wt], check=False)
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
+def reap_dead(repo, rid):
+    """Mark runs whose runner process died without completing as failed."""
+    st = repo.state()
+    r = st.reviews.get(rid)
+    if not r:
+        return
+    for name, run in r["runs"].items():
+        if run.get("state") == "running" and not pid_alive(run.get("pid")):
+            repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": False,
+                         "error": "runner process %s died" % run.get("pid")})
+        elif run.get("state") == "queued" and now() - r["ts"] > 120:
+            repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": False,
+                         "error": "runner never started"})
+
+
+def wait_review(repo, rid, timeout):
+    deadline = now() + timeout
+    while True:
+        reap_dead(repo, rid)
+        r = repo.state().reviews[rid]
+        if repo.state().review_done(r):
+            return True
+        if now() >= deadline:
+            return False
+        time.sleep(1)
+
+
+# --------------------------------------------------------------------------
+# formatting
+
+
+def fmt_finding(f, verbose=True):
+    loc = f.get("file") or "?"
+    if f.get("line"):
+        loc += ":%s" % f["line"]
+        if f.get("end_line") and f["end_line"] != f["line"]:
+            loc += "-%s" % f["end_line"]
+    head = "[%s] %-7s %s  (%s, %s)%s" % (f["fid"], f["severity"], loc, f["reviewer"], short(f["sha"]),
+                                         "" if f["status"] == "open" else "  -> " + f["status"])
+    if not verbose:
+        return head + "\n    " + f["title"]
+    out = [head, "    " + f["title"]]
+    if f.get("body"):
+        out += ["    " + l for l in f["body"].splitlines()]
+    if f.get("suggestion"):
+        out.append("    Suggestion: " + f["suggestion"].replace("\n", "\n    "))
+    for h in f["history"]:
+        t = h.get("type")
+        if t == "finding.reopened":
+            out.append("    Reopened by %s: %s" % (h.get("by"), h.get("note") or h.get("verdict", "")))
+        elif t == "comment":
+            out.append("    Comment (%s): %s" % (h.get("by"), h.get("text")))
+        elif t == "finding.resolved":
+            out.append("    Resolved %s by %s%s" % (h["resolution"], h.get("by"),
+                                                     (": " + h["note"]) if h.get("note") else ""))
+    return "\n".join(out)
+
+
+NEXT_STEPS = """Next steps:
+  1. Fix each finding, or decide deliberately not to.
+  2. Commit your changes.
+  3. Record every outcome:
+       {revq} resolve F1 --fixed                 # fixed in your latest commit
+       {revq} resolve F1 --wontfix "reason"      # reviewers see your reason and may dispute it
+       {revq} resolve F1 --dup F2                # same issue as another finding
+  4. Finish again (or run `{revq} gate`). The reviewers will check your fixes."""
+
+
+# --------------------------------------------------------------------------
+# commands
+
+
+def get_repo():
+    try:
+        return Repo()
+    except NotARepo:
+        die("not inside a git repository")
+
+
+def branch_or_die(repo, name=None):
+    b = name or repo.branch()
+    if not b:
+        die("HEAD is detached; pass --branch")
+    return b
+
+
+def cmd_enable(a):
+    repo = get_repo()
+    b = branch_or_die(repo, a.branch)
+    repo.append({"type": "branch.enabled", "branch": b})
+    cfg = load_config(repo.root)
+    names = ", ".join(r["name"] for r in cfg["reviewer"]) or "none configured (edit .revq.toml)"
+    print("revq enabled on %s (reviewers: %s, max %d rounds)." % (b, names, int(cfg["max_rounds"])))
+
+
+def cmd_disable(a):
+    repo = get_repo()
+    b = branch_or_die(repo, a.branch)
+    repo.append({"type": "branch.disabled", "branch": b})
+    print("revq disabled on %s." % b)
+
+
+def cmd_request(a):
+    repo = get_repo()
+    cfg = load_config(repo.root)
+    b = branch_or_die(repo, a.branch)
+    sha = repo.resolve(a.sha)
+    rid = request_review(repo, cfg, b, sha, a.reviewer)
+    print("Requested %s for %s on %s." % (rid, short(sha), b))
+    if a.wait:
+        return cmd_wait(argparse.Namespace(rid=rid, timeout=a.timeout or cfg["wait_timeout"]))
+    return 0
+
+
+def cmd_wait(a):
+    repo = get_repo()
+    cfg = load_config(repo.root)
+    st = repo.state()
+    rid = a.rid
+    if not rid:
+        b = branch_or_die(repo)
+        rs = st.branch_reviews(b, since_enable=False)
+        if not rs:
+            die("no reviews on %s" % b)
+        rid = rs[-1]["rid"]
+    ok = wait_review(repo, rid, int(a.timeout or cfg["wait_timeout"]))
+    print_review(repo.state().reviews[rid])
+    return 0 if ok else 1
+
+
+def print_review(r):
+    print("%s  %s on %s" % (r["rid"], short(r["sha"]), r.get("branch")))
+    for name, run in sorted(r["runs"].items()):
+        s = run.get("state")
+        detail = ""
+        if s == "done":
+            detail = "%d new finding(s)" % len(run.get("added", []))
+        elif s == "failed":
+            detail = run.get("error", "")
+        print("  %-12s %-8s %s" % (name, s, detail))
+
+
+def cmd_list(a):
+    repo = get_repo()
+    st = repo.state()
+    b = branch_or_die(repo, a.branch)
+    statuses = None if a.all else ["open"]
+    fs = st.branch_findings(b, statuses)
+    if a.json:
+        print(json.dumps(fs, indent=2))
+        return 0
+    if not fs:
+        print("No %sfindings on %s." % ("" if a.all else "open ", b))
+        return 0
+    for f in fs:
+        print(fmt_finding(f, verbose=a.verbose))
+    return 0
+
+
+def cmd_show(a):
+    repo = get_repo()
+    f = repo.state().findings.get(a.fid)
+    if not f:
+        die("no finding %s" % a.fid)
+    if a.json:
+        print(json.dumps(f, indent=2))
+    else:
+        print(fmt_finding(f))
+        if f.get("snippet"):
+            print("    Code at %s: %s" % (short(f["sha"]), f["snippet"]))
+
+
+def cmd_resolve(a):
+    repo = get_repo()
+    with repo.locked():
+        st = repo.state()
+        ids = a.fids
+        for fid in ids:
+            if fid not in st.findings:
+                die("no finding %s" % fid)
+        if a.dup and a.dup not in st.findings:
+            die("no finding %s" % a.dup)
+        resolution = "fixed" if a.fixed else "wontfix" if a.wontfix is not None else "duplicate"
+        note = a.note or (a.wontfix if a.wontfix is not None else "")
+        if resolution == "wontfix" and not note.strip():
+            die("--wontfix needs a reason")
+        sha = repo.resolve(a.sha) if a.sha else repo.head()
+        for fid in ids:
+            repo.append({"type": "finding.resolved", "fid": fid, "resolution": resolution, "sha": sha,
+                         "note": note, "dup_of": a.dup})
+    print("Marked %s as %s%s." % (", ".join(ids), resolution, " in " + short(sha) if resolution == "fixed" else ""))
+
+
+def cmd_reopen(a):
+    repo = get_repo()
+    if a.fid not in repo.state().findings:
+        die("no finding %s" % a.fid)
+    repo.append({"type": "finding.reopened", "fid": a.fid, "note": a.note or ""})
+    print("Reopened %s." % a.fid)
+
+
+def cmd_comment(a):
+    repo = get_repo()
+    if a.fid not in repo.state().findings:
+        die("no finding %s" % a.fid)
+    repo.append({"type": "comment", "fid": a.fid, "text": a.text})
+    print("Comment added to %s." % a.fid)
+
+
+def cmd_status(a):
+    repo = get_repo()
+    cfg = load_config(repo.root)
+    st = repo.state()
+    b = repo.branch()
+    print("Branch:    %s (%s)" % (b or "(detached)", "enabled" if st.enabled.get(b) else "not enabled"))
+    print("Reviewers: %s" % (", ".join(r["name"] for r in cfg["reviewer"]) or "none"))
+    if not b:
+        return 0
+    rs = st.branch_reviews(b)
+    print("Rounds:    %d of %d" % (len(rs), int(cfg["max_rounds"])))
+    counts = {}
+    for f in st.branch_findings(b):
+        counts[f["status"]] = counts.get(f["status"], 0) + 1
+    print("Findings:  %s" % (", ".join("%d %s" % (v, k) for k, v in sorted(counts.items())) or "none"))
+    for r in st.branch_reviews(b, since_enable=False)[-3:]:
+        print_review(r)
+    return 0
+
+
+def cmd_review(a):
+    """Print a review task for an interactive reviewer."""
+    repo = get_repo()
+    cfg = load_config(repo.root)
+    sha = repo.resolve(a.sha)
+    b = a.branch or repo.branch()
+    name = a.reviewer or "manual"
+    cmd = revq_command()
+    where = ("Your working directory is the live checkout; if it has uncommitted changes, review the commit, "
+             "not the working tree (use `git show %s:<path>`)." % short(sha))
+    print(build_prompt(repo, cfg, b, sha, name, where))
+    print("## Submitting\n\nWhen you are done, save your final json block to a file and run:\n\n"
+          "    %s submit --reviewer %s --sha %s --branch %s < your-result.json\n\n"
+          "(`submit` also accepts your whole answer as text and picks out the last json block.)"
+          % (cmd, name, sha, b))
+    return 0
+
+
+def cmd_submit(a):
+    repo = get_repo()
+    sha = repo.resolve(a.sha)
+    b = branch_or_die(repo, a.branch)
+    text = open(a.file).read() if a.file else sys.stdin.read()
+    try:
+        payload = extract_payload(text)
+    except ValueError as e:
+        die(str(e))
+    added, nv, skipped = record_result(repo, payload, a.reviewer, b, sha)
+    print("Recorded %d new finding(s)%s, %d verdict(s)%s." % (
+        len(added), (" (" + ", ".join(added) + ")") if added else "", nv,
+        ", skipped %d duplicate/invalid" % len(skipped) if skipped else ""))
+
+
+def read_hook_input():
+    if sys.stdin is None or sys.stdin.isatty():
+        return None
+    try:
+        # Hooks write their JSON immediately; don't block if an agent left stdin open.
+        if not select.select([sys.stdin], [], [], 0.5)[0]:
+            return None
+        data = sys.stdin.read()
+    except Exception:  # noqa: BLE001
+        return None
+    if not data.strip():
+        return None
+    try:
+        obj = json.loads(data)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+class Gate(object):
+    def __init__(self, fmt):
+        self.fmt = fmt
+
+    def allow(self, note=None):
+        if note:
+            if self.fmt == "hook":
+                print(json.dumps({"systemMessage": "revq: " + note}))
+            else:
+                print("revq: " + note)
+        return 0
+
+    def block(self, text):
+        if self.fmt == "hook":
+            sys.stderr.write(text + "\n")
+            return 2
+        print(text)
+        return 1
+
+
+def cmd_gate(a):
+    hook = read_hook_input()
+    fmt = a.format or ("hook" if hook is not None else "plain")
+    g = Gate(fmt)
+    if os.environ.get("REVQ_REVIEWER"):
+        return g.allow()
+    cwd = (hook or {}).get("cwd") or os.getcwd()
+    try:
+        repo = Repo(cwd)
+    except NotARepo:
+        return g.allow()
+    cfg = load_config(repo.root)
+    b = repo.branch()
+    st = repo.state()
+    if not b or not st.enabled.get(b):
+        return g.allow(None if fmt == "hook" else "not enabled on this branch; nothing to do.")
+    cmd = revq_command()
+    if not cfg["reviewer"]:
+        return g.allow("no reviewers configured in .revq.toml; skipping review.")
+
+    if repo.dirty():
+        return g.block("revq: you have uncommitted changes. Commit your work (or add stray files to "
+                       ".gitignore) so it can be reviewed, then finish again.\n\n" + repo.dirty())
+
+    sha = repo.head()
+    block_on = set(cfg["block_on"])
+    rounds = st.branch_reviews(b)
+    for_head = [r for r in rounds if r["sha"] == sha]
+    base_ref = repo.base_ref(cfg)
+    if base_ref and repo.git(["merge-base", base_ref, sha], check=False) == sha and not for_head:
+        return g.allow(None if fmt == "hook" else "no commits beyond %s; nothing to review." % base_ref)
+
+    if for_head:
+        r = for_head[-1]
+    elif len(rounds) >= int(cfg["max_rounds"]):
+        n = len(st.branch_findings(b, ["open"]))
+        return g.allow("review round limit (%d) reached on %s; %s is unreviewed and %d finding(s) are open. "
+                       "A human should decide (`%s status`, `%s list`)." % (int(cfg["max_rounds"]), b, short(sha),
+                                                                          n, cmd, cmd))
+    else:
+        rid = request_review(repo, cfg, b, sha)
+        r = repo.state().reviews[rid]
+        sys.stderr.write("revq: requested %s of %s by %s; waiting...\n" % (r["rid"], short(sha),
+                                                                          ", ".join(r["reviewers"])))
+    if not wait_review(repo, r["rid"], int(cfg["wait_timeout"])):
+        return g.allow("reviews of %s are still running after %ss; run `%s wait` later." % (
+            short(sha), cfg["wait_timeout"], cmd))
+
+    st = repo.state()
+    r = st.reviews[r["rid"]]
+    failed = ["%s (%s)" % (n, run.get("error")) for n, run in r["runs"].items() if run.get("state") == "failed"]
+    open_f = st.branch_findings(b, ["open"])
+    blocking = [f for f in open_f if f["severity"] in block_on]
+    rounds_now = len(st.branch_reviews(b))
+    if blocking:
+        lines = ["revq: %d open finding(s) must be addressed before you finish (review round %d of %d, "
+                 "%s at %s)." % (len(blocking), rounds_now, int(cfg["max_rounds"]),
+                                 ", ".join(sorted(r["runs"])), short(sha)), ""]
+        for f in blocking:
+            lines += [fmt_finding(f), ""]
+        rest = len(open_f) - len(blocking)
+        if rest:
+            lines += ["There are also %d non-blocking finding(s) (%s); see `%s list`. Fix or resolve them "
+                      "if worthwhile." % (rest, "/".join(s for s in SEVERITIES if s not in block_on), cmd), ""]
+        if failed:
+            lines += ["Note: reviewer(s) failed: %s" % "; ".join(failed), ""]
+        if rounds_now >= int(cfg["max_rounds"]):
+            lines += ["This was the last review round. Your fixes will not be re-reviewed automatically; "
+                      "a human will check the outcome.", ""]
+        lines.append(NEXT_STEPS.format(revq=cmd))
+        return g.block("\n".join(lines))
+    note = "review of %s passed (%d open non-blocking finding(s))." % (short(sha), len(open_f))
+    if failed:
+        note += " Reviewer(s) failed: %s." % "; ".join(failed)
+    return g.allow(note)
+
+
+def cmd_log(a):
+    repo = get_repo()
+    for ev in repo.events()[-a.n:]:
+        print(json.dumps(ev, sort_keys=True))
+
+
+def cmd_export(a):
+    repo = get_repo()
+    st = repo.state()
+    b = branch_or_die(repo, a.branch)
+    fs = st.branch_findings(b)
+    rs = st.branch_reviews(b, since_enable=False)
+    out = ["## Local review summary (revq)", ""]
+    out.append("%d review round(s) on `%s`; reviewers: %s." % (
+        len(rs), b, ", ".join(sorted(set(n for r in rs for n in r["runs"]))) or "none"))
+    out.append("")
+    if not fs:
+        out.append("No findings.")
+    for status in ["open", "fixed", "wontfix", "duplicate"]:
+        group = [f for f in fs if f["status"] == status]
+        if not group:
+            continue
+        out += ["### %s (%d)" % (status.capitalize(), len(group)), ""]
+        for f in group:
+            res = f.get("resolution") or {}
+            extra = ""
+            if status == "fixed" and res.get("sha"):
+                extra = " — fixed in %s" % short(res["sha"])
+            elif status == "wontfix":
+                extra = " — wontfix: %s" % res.get("note", "")
+            elif status == "duplicate":
+                extra = " — duplicate of %s" % res.get("dup_of")
+            out.append("- **%s** `%s:%s` %s _(%s, %s)_%s" % (f["severity"], f.get("file"), f.get("line"),
+                                                              f["title"], f["reviewer"], f["fid"], extra))
+        out.append("")
+    print("\n".join(out))
+
+
+def cmd_run(a):
+    repo = get_repo()
+    return run_reviewer(repo, a.rid, a.reviewer)
+
+
+# --------------------------------------------------------------------------
+# init: harness adapters
+
+
+AGENTS_BLOCK = """<!-- revq:start -->
+## Local code review (revq)
+
+This repository uses `revq`, a local review queue shared by all coding agents. Its commands print \
+the next steps; follow their output.
+
+- **Implementing:** before you finish a task, commit your work and run `revq gate`. If it lists open \
+findings, fix them (or decide deliberately not to), commit, record each outcome with `revq resolve`, \
+and run `revq gate` again until it exits 0. In harnesses with a stop hook this runs automatically.
+- **Reviewing:** when asked to review, run `revq review --reviewer <your-harness-name>` and follow it.
+- `revq guide` explains the whole protocol.
+<!-- revq:end -->
+"""
+
+SKILL_MD = """---
+name: revq
+description: Local code review loop with revq. Use when asked to review changes locally, to request a review from other agents, or to handle revq review findings.
+---
+
+Run `revq guide` and follow it.
+
+- To review the current commit: `revq review --reviewer <your-harness-name>`, then submit with the `revq submit` command it prints.
+- To get reviewed by the configured reviewers and act on findings: commit, then `revq gate`.
+"""
+
+REVIEW_MD = """<!--
+Repository-specific review rules for revq. Everything in this file is added to every reviewer's prompt.
+Keep it short and concrete. Delete this comment.
+
+Examples:
+- All public API changes need a test in tests/api/.
+- We target Python 3.9; flag syntax that needs a newer version.
+- Ignore generated files under gen/.
+-->
+"""
+
+
+def toml_reviewers():
+    found = []
+    if shutil.which("codex"):
+        found.append(('codex', 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -', True))
+    if shutil.which("gemini"):
+        found.append(('gemini', 'gemini --approval-mode plan --skip-trust -p "Do the review task given on stdin."', True))
+    if shutil.which("claude"):
+        found.append(('claude', 'claude -p --allowedTools "Read Grep Glob Bash(git diff:*) Bash(git show:*) '
+                                'Bash(git log:*) Bash(git blame:*)"', False))
+    return found
+
+
+def default_toml():
+    lines = [
+        "# revq configuration. Commit this file.",
+        "# Single-line values only if you run revq on Python < 3.11.",
+        "",
+        "max_rounds = 3                      # review rounds per enabled branch before handing to a human",
+        'block_on = ["blocker", "major"]     # severities that stop the implementer from finishing',
+        "wait_timeout = 1500                 # seconds the gate waits for reviewers",
+        "reviewer_timeout = 1200             # seconds before a single reviewer is killed",
+        '# base = "main"                     # diff base; default: origin/HEAD, main or master',
+        "",
+        "# Each reviewer gets the review prompt on stdin and runs in a detached worktree at the reviewed",
+        "# commit. {out} is replaced with a file to read the answer from (otherwise stdout is used).",
+        "# Set enabled = false to keep an entry without running it.",
+    ]
+    found = toml_reviewers()
+    if not found:
+        found = [("codex", "codex exec --sandbox read-only -o {out} -", False)]
+    for name, cmd, enabled in found:
+        lines += ["", "[[reviewer]]", 'name = "%s"' % name, "cmd = '%s'" % cmd]
+        if not enabled:
+            lines.append("enabled = false")
+    return "\n".join(lines) + "\n"
+
+
+def upsert_block(path, block, start="<!-- revq:start -->", end="<!-- revq:end -->"):
+    text = open(path).read() if os.path.exists(path) else ""
+    if start in text and end in text:
+        new = text[:text.index(start)] + block.strip("\n") + text[text.index(end) + len(end):]
+    else:
+        new = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block
+    if new != text:
+        with open(path, "w") as f:
+            f.write(new)
+        return True
+    return False
+
+
+def write_if_missing(path, content):
+    if os.path.exists(path):
+        return False
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+    return True
+
+
+def install_claude_hook(path, command):
+    data = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            try:
+                data = json.load(f)
+            except ValueError:
+                die("%s is not valid JSON; add the Stop hook by hand" % path)
+    stop = data.setdefault("hooks", {}).setdefault("Stop", [])
+    for group in stop:
+        for h in group.get("hooks", []):
+            if "revq" in h.get("command", "") and " gate" in h.get("command", ""):
+                return False
+    stop.append({"hooks": [{"type": "command", "command": command + " gate", "timeout": 1800}]})
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    return True
+
+
+def cmd_init(a):
+    repo = get_repo()
+    root = repo.root
+    cmd = revq_command()
+    done = []
+
+    def note(changed, what):
+        done.append(("updated " if changed else "unchanged ") + what)
+
+    note(write_if_missing(os.path.join(root, ".revq.toml"), default_toml()), ".revq.toml")
+    note(write_if_missing(os.path.join(root, ".revq", "review.md"), REVIEW_MD), ".revq/review.md")
+    note(upsert_block(os.path.join(root, "AGENTS.md"), AGENTS_BLOCK), "AGENTS.md")
+
+    claude_md = os.path.join(root, "CLAUDE.md")
+    text = open(claude_md).read() if os.path.exists(claude_md) else ""
+    if "@AGENTS.md" not in text and "<!-- revq:start -->" not in text:
+        with open(claude_md, "w") as f:
+            f.write((text.rstrip("\n") + "\n\n" if text.strip() else "") + "@AGENTS.md\n")
+        note(True, "CLAUDE.md (imports AGENTS.md)")
+    else:
+        note(False, "CLAUDE.md")
+
+    gemini_md = os.path.join(root, "GEMINI.md")
+    note(upsert_block(gemini_md, AGENTS_BLOCK), "GEMINI.md")
+
+    if not a.no_hook:
+        settings = os.path.join(root, ".claude", "settings.local.json" if a.local else "settings.json")
+        # Committed config must not contain this machine's path; local settings may.
+        hook_cmd = cmd if a.local else "revq"
+        note(install_claude_hook(settings, hook_cmd), os.path.relpath(settings, root) + " (Stop hook)")
+
+    for d in [".claude/skills/revq", ".agents/skills/revq"]:
+        note(write_if_missing(os.path.join(root, d, "SKILL.md"), SKILL_MD), d + "/SKILL.md")
+
+    print("\n".join("  " + d for d in done))
+    print("""
+Next:
+  - Review .revq.toml (reviewers detected on this machine) and .revq/review.md (your review rules).
+  - Commit these files so every harness and worktree sees them.
+  - On a feature branch: `{cmd} enable`, then work as usual. Claude Code is gated by its Stop hook;
+    other harnesses follow the AGENTS.md / GEMINI.md instructions or call `{cmd} gate` from their own
+    stop hook if they have one.""".format(cmd=cmd))
+    if cmd != "revq":
+        print("  - revq is not on your PATH, so the Stop hook and AGENTS.md instructions cannot run it yet.\n"
+              "    Install it, e.g.: ln -s %s ~/.local/bin/revq" % cmd)
+
+
+GUIDE = """revq: local review protocol for coding agents
+=============================================
+
+All agents share one review queue for this repository (stored inside .git, never pushed).
+Findings are attached to commits on a branch. Ids look like F12 (finding) and R3 (review).
+
+IF YOU ARE IMPLEMENTING
+  1. Do the work and commit it. Unreviewed work cannot be uncommitted.
+  2. Run `revq gate` (Claude Code runs it for you when you stop, if the branch is enabled).
+     It asks the configured reviewers to review HEAD, waits, and then either exits 0 (done) or
+     lists open blocking findings.
+  3. For each finding: fix it, or decide not to. Commit the fixes. Then record the outcome:
+       revq resolve F12 --fixed                    # fixed in HEAD (or --sha <commit>)
+       revq resolve F12 --wontfix "reason"         # a reason is required; reviewers may dispute it
+       revq resolve F12 --dup F7
+       revq comment F12 "context for the reviewer"
+  4. Run `revq gate` again (or just finish). Reviewers check your fixes in the next round.
+     After max_rounds the gate lets you finish and leaves the remainder to a human.
+  Useful: `revq list` (open findings), `revq list --all -v`, `revq show F12`, `revq status`.
+
+IF YOU ARE REVIEWING
+  - Spawned by revq: just follow the prompt you were given; it ends with the output format.
+  - Asked interactively: run `revq review --reviewer <your-harness-name>`. It prints the task
+    (diff, previous findings, repository rules, output format) and the `revq submit` command
+    to record your result.
+
+FOR HUMANS
+  revq init        set up config and harness adapters in this repository
+  revq enable      turn the gate on for the current branch (resets the round counter)
+  revq disable     turn it off
+  revq request     ask reviewers to review HEAD now (--wait to block)
+  revq export      markdown summary, e.g. for the PR description
+  revq log         raw events
+"""
+
+
+def cmd_guide(a):
+    print(GUIDE)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="revq", description="Local, harness-agnostic review queue for coding agents.")
+    p.add_argument("--version", action="version", version="revq " + VERSION)
+    sub = p.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("init", help="write config and harness adapters into this repository")
+    s.add_argument("--no-hook", action="store_true", help="do not install the Claude Code Stop hook")
+    s.add_argument("--local", action="store_true", help="put the hook in .claude/settings.local.json")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("guide", help="print the agent-facing protocol")
+    s.set_defaults(fn=cmd_guide)
+
+    for name, fn, hlp in [("enable", cmd_enable, "enable the gate on a branch"),
+                          ("disable", cmd_disable, "disable the gate on a branch")]:
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("--branch")
+        s.set_defaults(fn=fn)
+
+    s = sub.add_parser("status", help="branch, rounds, findings, recent reviews")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("request", help="ask reviewers to review a commit")
+    s.add_argument("--sha", default="HEAD")
+    s.add_argument("--branch")
+    s.add_argument("--reviewer", action="append", help="only these reviewers (repeatable)")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=int)
+    s.set_defaults(fn=cmd_request)
+
+    s = sub.add_parser("wait", help="wait for a review to finish (default: latest on this branch)")
+    s.add_argument("rid", nargs="?")
+    s.add_argument("--timeout", type=int)
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("gate", help="review HEAD if needed; exit non-zero while blocking findings are open")
+    s.add_argument("--format", choices=["hook", "plain"], help="default: hook if hook JSON is on stdin")
+    s.set_defaults(fn=cmd_gate)
+
+    s = sub.add_parser("list", help="list findings on this branch")
+    s.add_argument("--all", action="store_true", help="include resolved findings")
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--branch")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("show", help="show one finding")
+    s.add_argument("fid")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("resolve", help="record how findings were handled")
+    s.add_argument("fids", nargs="+")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--fixed", action="store_true")
+    g.add_argument("--wontfix", metavar="REASON")
+    g.add_argument("--dup", metavar="FID")
+    s.add_argument("--sha", help="commit containing the fix (default HEAD)")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_resolve)
+
+    s = sub.add_parser("reopen", help="reopen a finding")
+    s.add_argument("fid")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_reopen)
+
+    s = sub.add_parser("comment", help="comment on a finding")
+    s.add_argument("fid")
+    s.add_argument("text")
+    s.set_defaults(fn=cmd_comment)
+
+    s = sub.add_parser("review", help="print a review task for an interactive reviewer")
+    s.add_argument("--reviewer")
+    s.add_argument("--sha", default="HEAD")
+    s.add_argument("--branch")
+    s.set_defaults(fn=cmd_review)
+
+    s = sub.add_parser("submit", help="record a reviewer's result (JSON or text with a json block)")
+    s.add_argument("--reviewer", required=True)
+    s.add_argument("--sha", default="HEAD")
+    s.add_argument("--branch")
+    s.add_argument("--file")
+    s.set_defaults(fn=cmd_submit)
+
+    s = sub.add_parser("export", help="markdown summary of the branch's review")
+    s.add_argument("--branch")
+    s.set_defaults(fn=cmd_export)
+
+    s = sub.add_parser("log", help="print raw events")
+    s.add_argument("-n", type=int, default=50)
+    s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("_run")  # internal: background reviewer runner
+    s.add_argument("rid")
+    s.add_argument("reviewer")
+    s.set_defaults(fn=cmd_run)
+
+    a = p.parse_args(argv)
+    if not getattr(a, "fn", None):
+        p.print_help()
+        return 0
+    try:
+        return a.fn(a) or 0
+    except RuntimeError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
