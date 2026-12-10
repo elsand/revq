@@ -117,7 +117,9 @@ A layer that defines `[[reviewer]]` entries replaces the reviewer list from earl
 - `{out}`: a file to read the answer from; without it, stdout is used.
 - `{worktree}`: the reviewer's worktree.
 
-Per-reviewer keys: `prompt_extra`, `max_diff_chars`, `timeout`, `enabled`. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
+Per-reviewer keys: `prompt_extra`, `max_diff_chars`, `timeout`, `enabled`, `unset_env` (more variables to remove).
+
+Reviewers don't inherit the variables that tie a process to the Claude Code session that started the gate (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, the messaging socket and similar). A Claude Code reviewer therefore runs as its own session, using the `claude` command-line tool's own sign-in. Your settings such as `ANTHROPIC_API_KEY` or `CLAUDE_CONFIG_DIR` are kept. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
 
 ## Commands
 
@@ -150,7 +152,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 48 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 49 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
@@ -159,11 +161,10 @@ This is a prototype. Tested:
   - setup never changing an existing revq hook, and uninstall removing only the exact entry setup added;
   - filenames that aren't valid UTF-8;
   - the fallback config reader.
-- Real reviews with **Codex** (codex-cli 0.172) and **agy** (1.5.27). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
+- Real reviews with **Codex** (codex-cli 0.172), **agy** (1.5.27) and **Claude Code** (2.1.311). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
 
 Not yet verified:
 
-- Claude Code as a reviewer.
 - An agy stop hook (agy has hooks; it currently follows the GEMINI.md instruction).
 - Whether `~/.codex/skills` is picked up.
 - A Codex stop hook (Codex has hooks; revq relies on the AGENTS.md instruction for now).

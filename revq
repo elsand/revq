@@ -775,6 +775,23 @@ def request_review(repo, cfg, branch, sha, reviewers=None, trigger="manual"):
     return rid
 
 
+# Variables that tie a process to the Claude Code session that launched it (set when the gate runs
+# as a hook). A reviewer must be its own session, not a child of the implementer's. User settings
+# such as ANTHROPIC_API_KEY or CLAUDE_CONFIG_DIR are kept.
+SESSION_ENV = ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+               "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_HOST_SESSION_ID",
+               "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_CHILD_NOTES_DIR",
+               "CLAUDE_CODE_SDK_HAS_HOST_AUTH_REFRESH", "CLAUDE_CODE_EXECPATH"]
+
+
+def reviewer_env(rcfg, **extra):
+    env = dict(os.environ)
+    for k in SESSION_ENV + list(rcfg.get("unset_env") or []):
+        env.pop(k, None)
+    env.update(extra)
+    return env
+
+
 def substitute(cmd, values):
     """Replace {name} placeholders with shell-quoted values. A placeholder already wrapped in quotes
     ("{x}" or '{x}') is treated like the bare form, so both styles get a single correct quoting."""
@@ -816,8 +833,7 @@ def run_reviewer(repo, rid, name):
         with open(prompt_file, "w") as f:
             f.write(prompt)
         cmd = substitute(rcfg["cmd"], {"out": out_path, "worktree": wt, "prompt_file": prompt_file})
-        env = dict(os.environ, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"])
-        env.pop("CLAUDECODE", None)
+        env = reviewer_env(rcfg, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"])
         timeout = int(rcfg.get("timeout", cfg.get("reviewer_timeout", 1200)))
         print("[revq] %s: running in %s: %s" % (name, wt, cmd), flush=True)
         p = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=wt, env=env, stdin=subprocess.PIPE,

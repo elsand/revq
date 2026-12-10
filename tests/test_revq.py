@@ -411,6 +411,17 @@ class TestPersonalAndWorkspaces(RepoCase):
     def test_config_hides_internal_keys(self):
         self.assertNotIn("_untrusted", self.revq("config").stdout)
 
+    def test_reviewer_does_not_inherit_claude_session(self):
+        with open(self.store("config.toml"), "w") as f:
+            f.write("wait_timeout = 60\n[[reviewer]]\nname = \"iso\"\nunset_env = [\"MY_SECRET\"]\n"
+                    "cmd = 'test -z \"$CLAUDE_CODE_SESSION_ID$CLAUDECODE$MY_SECRET\" && test -n \"$KEEP_ME\" && %s %s'\n"
+                    % (sys.executable, FAKE))
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        r = self.hook_gate(CLAUDE_CODE_SESSION_ID="s1", CLAUDECODE="1", MY_SECRET="x", KEEP_ME="y")
+        self.assertEqual(r.returncode, 2, r.stdout + open(self.store("runs", "R1-iso.log")).read())
+
     def test_gate_leaves_no_trace_when_not_enabled(self):
         shutil.rmtree(self.store())
         self.assertEqual(self.hook_gate().returncode, 0)
