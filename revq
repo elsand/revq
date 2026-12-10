@@ -1101,7 +1101,13 @@ def cmd_status(a):
             auto_n, int(cfg["max_rounds"]),
             "; %d review(s) in all, manual ones don't count" % total if total != auto_n else ""))
     else:
-        print("Reviews:   %d, all manual (review isn't enabled here, so there is no automatic loop or limit)" % total)
+        past_auto = len([r for r in st.branch_reviews(b, since_enable=False) if r.get("trigger") == "gate"])
+        if past_auto:
+            print("Reviews:   %d (%d automatic from when review was enabled, %d manual); review isn't enabled "
+                  "here now, so no automatic loop runs" % (total, past_auto, total - past_auto))
+        else:
+            print("Reviews:   %d, all manual (review isn't enabled here, so there is no automatic loop or limit)"
+                  % total)
     counts = {}
     for f in st.branch_findings(b):
         counts[f["status"]] = counts.get(f["status"], 0) + 1
@@ -1774,7 +1780,11 @@ def cmd_init(a):
         settings = os.path.join(root, ".claude", "settings.local.json" if a.local else "settings.json")
         # Committed config must not contain this machine's path; local settings may.
         hook_cmd = cmd if a.local else "revq"
-        note(bool(install_claude_hook(settings, hook_cmd)[0]), os.path.relpath(settings, root) + " (Stop hook)")
+        added, existing = install_claude_hook(settings, hook_cmd)
+        note(bool(added), os.path.relpath(settings, root) + " (Stop hook)")
+        if existing and existing != hook_cmd + " gate":
+            done.append("note: kept the existing Stop hook `%s` unchanged; if it doesn't run, change it to "
+                        "`%s gate`" % (existing, hook_cmd))
 
     for d in [".claude/skills/revq", ".agents/skills/revq"]:
         note(write_if_missing(os.path.join(root, d, "SKILL.md"), SKILL_MD), d + "/SKILL.md")

@@ -143,6 +143,15 @@ class TestLoop(RepoCase):
         st = self.revq("status").stdout
         self.assertIn("1 of 1 automatic rounds used; 3 review(s) in all", st)
 
+    def test_status_after_disable_keeps_automatic_history(self):
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        self.hook_gate()
+        self.revq("request", "--wait")
+        self.revq("disable")
+        self.assertIn("Reviews:   2 (1 automatic from when review was enabled, 1 manual)", self.revq("status").stdout)
+
     def test_status_without_enable_shows_no_limit(self):
         self.write("app.py", "ok\n")
         self.commit("app")
@@ -236,6 +245,17 @@ class TestInit(RepoCase):
                   ".agents/skills/revq/SKILL.md"]:
             self.assertTrue(os.path.exists(os.path.join(self.dir, p)), p)
         revq_mod.parse_toml(open(os.path.join(self.dir, ".revq.toml")).read())  # generated config parses
+
+
+class TestInitLocal(RepoCase):
+    def test_init_local_keeps_existing_hook_with_note(self):
+        path = os.path.join(self.dir, ".claude", "settings.local.json")
+        os.makedirs(os.path.dirname(path))
+        old = {"type": "command", "command": "/old place/revq gate", "timeout": 1800}
+        json.dump({"hooks": {"Stop": [{"hooks": [old]}]}}, open(path, "w"))
+        out = self.revq("init", "--local").stdout
+        self.assertIn("kept the existing Stop hook `/old place/revq gate`", out)
+        self.assertEqual(json.load(open(path))["hooks"]["Stop"][0]["hooks"], [old])
 
 
 class TestPersonalAndWorkspaces(RepoCase):
