@@ -32,7 +32,7 @@ SEVERITIES = ["blocker", "major", "minor", "nit"]
 RESOLUTIONS = ["fixed", "wontfix", "duplicate"]
 
 DEFAULT_CONFIG = {
-    "max_rounds": 3,
+    "max_rounds": 5,
     "block_on": ["blocker", "major"],
     "wait_timeout": 1500,
     "reviewer_timeout": 1200,
@@ -506,6 +506,11 @@ class State(object):
         rs = [r for r in self.reviews.values() if r.get("branch") == branch and r["ts"] >= t0]
         return sorted(rs, key=lambda r: r["ts"])
 
+    def automatic_rounds(self, branch):
+        """Reviews the gate started since the branch was (last) enabled. Only these count toward
+        max_rounds; reviews requested by hand (`revq request`, older events) never do."""
+        return [r for r in self.branch_reviews(branch) if r.get("trigger") == "gate"]
+
     def review_done(self, r):
         return all(run.get("state") in ("done", "failed") for run in r["runs"].values())
 
@@ -747,7 +752,7 @@ def build_prompt(repo, cfg, branch, sha, reviewer, where, limit=None):
 # requesting and running reviews
 
 
-def request_review(repo, cfg, branch, sha, reviewers=None):
+def request_review(repo, cfg, branch, sha, reviewers=None, trigger="manual"):
     names = [r["name"] for r in cfg["reviewer"]]
     if reviewers:
         unknown = [n for n in reviewers if n not in names]
@@ -759,7 +764,8 @@ def request_review(repo, cfg, branch, sha, reviewers=None):
     with repo.locked():
         st = repo.state()
         rid = st.next_id("R", st.reviews)
-        repo.append({"type": "review.requested", "rid": rid, "branch": branch, "sha": sha, "reviewers": names})
+        repo.append({"type": "review.requested", "rid": rid, "branch": branch, "sha": sha, "reviewers": names,
+                     "trigger": trigger})
     for name in names:
         log = os.path.join(repo.store, "runs", "%s-%s.log" % (rid, name))
         with open(log, "w") as lf:
@@ -1088,8 +1094,14 @@ def cmd_status(a):
     print("Config:    %s" % (", ".join(cfg["_sources"]) or "defaults only"))
     if untrusted_note(cfg):
         print("Warning:   " + untrusted_note(cfg))
-    rs = st.branch_reviews(b)
-    print("Rounds:    %d of %d" % (len(rs), int(cfg["max_rounds"])))
+    total = len(st.branch_reviews(b, since_enable=False))
+    if why:
+        auto_n = len(st.automatic_rounds(b))
+        print("Rounds:    %d of %d automatic rounds used%s" % (
+            auto_n, int(cfg["max_rounds"]),
+            "; %d review(s) in all, manual ones don't count" % total if total != auto_n else ""))
+    else:
+        print("Reviews:   %d, all manual (review isn't enabled here, so there is no automatic loop or limit)" % total)
     counts = {}
     for f in st.branch_findings(b):
         counts[f["status"]] = counts.get(f["status"], 0) + 1
@@ -1211,8 +1223,8 @@ def gate(a, hook, fmt, g):
 
     sha = repo.head()
     block_on = set(cfg["block_on"])
-    rounds = st.branch_reviews(b)
-    for_head = [r for r in rounds if r["sha"] == sha]
+    rounds = st.automatic_rounds(b)
+    for_head = [r for r in st.branch_reviews(b) if r["sha"] == sha]
     base_ref = repo.base_ref(cfg)
     if base_ref and repo.git(["merge-base", base_ref, sha], check=False) == sha and not for_head:
         return g.allow(None if fmt == "hook" else "no commits beyond %s; nothing to review." % base_ref)
@@ -1221,11 +1233,11 @@ def gate(a, hook, fmt, g):
         r = for_head[-1]
     elif len(rounds) >= int(cfg["max_rounds"]):
         n = len(st.branch_findings(b, ["open"]))
-        return g.allow("review round limit (%d) reached on %s; %s is unreviewed and %d finding(s) are open. "
+        return g.allow("all %d automatic review round(s) used on %s; %s is unreviewed and %d finding(s) are open. "
                        "A human should decide (`%s status`, `%s list`)." % (int(cfg["max_rounds"]), label(b), short(sha),
                                                                           n, cmd, cmd))
     else:
-        rid = request_review(repo, cfg, b, sha)
+        rid = request_review(repo, cfg, b, sha, trigger="gate")
         r = repo.state().reviews[rid]
         sys.stderr.write("revq: requested %s of %s by %s; waiting...\n" % (r["rid"], short(sha),
                                                                           ", ".join(r["reviewers"])))
@@ -1238,9 +1250,9 @@ def gate(a, hook, fmt, g):
     failed = ["%s (%s)" % (n, run.get("error")) for n, run in r["runs"].items() if run.get("state") == "failed"]
     open_f = st.branch_findings(b, ["open"])
     blocking = [f for f in open_f if f["severity"] in block_on]
-    rounds_now = len(st.branch_reviews(b))
+    rounds_now = len(st.automatic_rounds(b))
     if blocking:
-        lines = ["revq: %d open finding(s) must be addressed before you finish (review round %d of %d, "
+        lines = ["revq: %d open finding(s) must be addressed before you finish (automatic review round %d of %d, "
                  "%s at %s)." % (len(blocking), rounds_now, int(cfg["max_rounds"]),
                                  ", ".join(sorted(r["runs"])), short(sha)), ""]
         for f in blocking:
@@ -1375,7 +1387,7 @@ def default_toml(header="# revq configuration for this repository. Commit this f
         header,
         "# Single-line values only if you run revq on Python < 3.11.",
         "",
-        "max_rounds = 3                      # review rounds per enabled branch before handing to a human",
+        "max_rounds = 5                      # automatic review rounds per enabled branch before handing to you",
         'block_on = ["blocker", "major"]     # severities that stop the implementer from finishing',
         "wait_timeout = 1500                 # seconds the gate waits for reviewers",
         "reviewer_timeout = 1200             # seconds before a single reviewer is killed",
@@ -1802,7 +1814,8 @@ IF YOU ARE IMPLEMENTING
        revq resolve F12 --dup F7
        revq comment F12 "context for the reviewer"
   4. Run `revq gate` again (or just finish). Reviewers check your fixes in the next round.
-     After max_rounds the gate lets you finish and leaves the remainder to a human.
+     After max_rounds automatic rounds (5 by default; reviews requested by hand don't count) the
+     gate lets you finish and leaves the remainder to a human.
   Useful: `revq list` (open findings), `revq list --all -v`, `revq show F12`, `revq status`.
 
 IF YOU ARE REVIEWING

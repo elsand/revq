@@ -47,7 +47,7 @@ These choices are stored in the repository's `.git/revq/`, so they apply to all 
 2. It starts every configured reviewer in the background, each in its own detached worktree at HEAD, and waits.
 3. If blocking findings (blocker or major, by default) are open, the agent is sent back to work with the findings and the exact `revq resolve` commands to run.
 4. The next time the agent stops, the reviewers check the fixes and either confirm them or reopen the findings.
-5. After `max_rounds` the agent is allowed to finish, and the outcome is left for you to decide.
+5. After `max_rounds` automatic rounds (5 by default) the agent is allowed to finish, and the rest is left for you to decide. Only rounds the gate starts count toward the limit. Reviews you request with `revq request` don't, and `revq enable` resets the count.
 
 When the queue is clean, push. `revq export` writes a markdown summary you can paste into the PR.
 
@@ -89,7 +89,7 @@ You don't paste prompts. revq builds the review prompt itself: the diff, changes
 All `review.md` files that exist are used together, from the matching places (`~/.config/revq/`, `.revq/`, `.git/revq/`).
 
 ```toml
-max_rounds = 3
+max_rounds = 5             # automatic rounds per enabled branch; manual reviews don't count
 block_on = ["blocker", "major"]
 wait_timeout = 1500        # seconds the gate waits for reviewers
 reviewer_timeout = 1200    # per reviewer
@@ -150,7 +150,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 44 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 46 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;

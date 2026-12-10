@@ -125,6 +125,30 @@ class TestLoop(RepoCase):
         exp = self.revq("export").stdout
         self.assertIn("### Fixed (1)", exp)
 
+    def test_manual_reviews_do_not_use_up_automatic_rounds(self):
+        self.write(".revq.toml", CONFIG.format(py=sys.executable, fake=FAKE).replace("max_rounds = 3", "max_rounds = 1"))
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("trust")
+        self.revq("enable")
+        self.revq("request", "--wait")
+        self.write("app.py", "BUG 2\n")
+        self.commit("more")
+        self.revq("request", "--wait")
+        self.write("app.py", "BUG 3\n")
+        self.commit("even more")
+        r = self.hook_gate()  # two manual reviews so far; the one automatic round is still available
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("automatic review round 1 of 1", r.stderr)
+        st = self.revq("status").stdout
+        self.assertIn("1 of 1 automatic rounds used; 3 review(s) in all", st)
+
+    def test_status_without_enable_shows_no_limit(self):
+        self.write("app.py", "ok\n")
+        self.commit("app")
+        self.revq("request", "--wait")
+        self.assertIn("Reviews:   1, all manual", self.revq("status").stdout)
+
     def test_dirty_tree_blocks(self):
         self.write("app.py", "ok\n")
         self.commit("app")
@@ -147,7 +171,7 @@ class TestLoop(RepoCase):
         self.commit("more")
         r = self.hook_gate()
         self.assertEqual(r.returncode, 0)
-        self.assertIn("round limit", json.loads(r.stdout)["systemMessage"])
+        self.assertIn("all 1 automatic review round(s) used", json.loads(r.stdout)["systemMessage"])
 
     def test_wontfix_and_minor_do_not_block(self):
         self.write("app.py", "BUG\n")
