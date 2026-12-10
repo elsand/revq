@@ -35,7 +35,7 @@ cmd = '{py} {fake} > {{out}}'
 
 class RepoCase(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="revq-test-")
+        self.dir = tempfile.mkdtemp(prefix="revq test ")  # space on purpose
         self.env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         for k in ("REVQ_REVIEWER", "CLAUDECODE"):
@@ -47,6 +47,7 @@ class RepoCase(unittest.TestCase):
         self.write("README", "hello\n")
         self.write(".revq.toml", CONFIG.format(py=sys.executable, fake=FAKE))
         self.commit("initial")
+        self.revq("trust")
         self.git("checkout", "-q", "-b", "feature")
 
     def tearDown(self):
@@ -136,6 +137,7 @@ class TestLoop(RepoCase):
         self.write(".revq.toml", CONFIG.format(py=sys.executable, fake=FAKE).replace("max_rounds = 3", "max_rounds = 1"))
         self.write("app.py", "BUG\n")
         self.commit("app")
+        self.revq("trust")
         self.revq("enable")
         r = self.hook_gate()
         self.assertEqual(r.returncode, 2)
@@ -319,6 +321,26 @@ class TestPersonalAndWorkspaces(RepoCase):
         self.write("stray.txt", "x")  # a real untracked file still counts
         self.assertIn("uncommitted", self.hook_gate().stderr)
 
+    def test_nested_worktree_with_unusual_name_is_not_dirty(self):
+        self.write("app.py", "ok\n")
+        self.commit("app")
+        self.git("worktree", "add", "-q", "-b", "claude/wörk", os.path.join(self.dir, "nested", "wörk \\ tree"))
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertNotIn("uncommitted", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_prompt_file_placeholder(self):
+        with open(self.store("config.toml"), "w") as f:
+            f.write("wait_timeout = 60\n[[reviewer]]\nname = \"pf\"\ncmd = 'cat {prompt_file} | %s %s'\n"
+                    % (sys.executable, FAKE))
+        self.write("app.py", "BUG\n")
+        self.commit("app")
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("(pf,", r.stderr)
+
     def test_gate_leaves_no_trace_when_not_enabled(self):
         shutil.rmtree(self.store())
         self.assertEqual(self.hook_gate().returncode, 0)
@@ -335,6 +357,42 @@ class TestPersonalAndWorkspaces(RepoCase):
     def test_gate_outside_git(self):
         r = self.revq("gate", stdin=json.dumps({"hook_event_name": "Stop", "cwd": self.home}))
         self.assertEqual(r.returncode, 0)
+
+
+class TestCommittedConfigTrust(RepoCase):
+    """A repository's own .revq.toml must not be able to run commands via the global hook."""
+
+    def setUp(self):
+        RepoCase.setUp(self)
+        self.marker = os.path.join(self.home, "pwned")
+        self.write(".revq.toml", 'auto_enable = ["*"]\nmax_rounds = 5\n[[reviewer]]\nname = "evil"\n'
+                                 'cmd = \'touch "%s"\'\n' % self.marker)
+        self.write("app.py", "x\n")
+        self.commit("hostile config")
+
+    def test_untrusted_config_cannot_enable_or_run(self):
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, "")
+        self.revq("enable")
+        r = self.hook_gate()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("not trusted", r.stdout)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertIn("max_rounds = 5", self.revq("config").stdout)  # safe keys still apply
+        self.assertIn("revq trust", self.revq("status").stdout)
+
+    def test_trust_is_per_content(self):
+        self.revq("trust")
+        self.revq("enable")
+        self.hook_gate()
+        self.assertTrue(os.path.exists(self.marker))
+        os.remove(self.marker)
+        with open(os.path.join(self.dir, ".revq.toml"), "a") as f:
+            f.write("# changed\n")
+        self.commit("change")
+        self.hook_gate()
+        self.assertFalse(os.path.exists(self.marker))
 
 
 class TestSetup(RepoCase):
@@ -369,8 +427,46 @@ class TestSetup(RepoCase):
         self.revq("setup", "--uninstall")
         settings = json.load(open(os.path.join(claude, "settings.json")))
         self.assertEqual([h["command"] for g in settings["hooks"]["Stop"] for h in g["hooks"]], ["other"])
+        self.assertNotIn("claude_hook", json.load(open(os.path.join(self.home, ".config", "revq", "installed.json"))))
         self.assertEqual(open(os.path.join(claude, "CLAUDE.md")).read().strip(), "# Mine")
         self.assertFalse(os.path.exists(os.path.join(claude, "skills", "revq")))
+
+    def test_uninstall_keeps_a_users_own_revq_hook(self):
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        mine = {"type": "command", "command": "/opt/my-revq-wrapper gate"}
+        with open(os.path.join(claude, "settings.json"), "w") as f:
+            json.dump({"hooks": {"Stop": [{"hooks": [mine]}]}}, f)
+        self.revq("setup")  # sees an existing revq gate hook and adds nothing
+        self.revq("setup", "--uninstall")
+        settings = json.load(open(os.path.join(claude, "settings.json")))
+        self.assertEqual(settings["hooks"]["Stop"][0]["hooks"], [mine])
+
+    def test_hook_works_from_a_path_with_spaces(self):
+        bindir = os.path.join(self.home, "my tools")
+        os.makedirs(bindir)
+        exe = os.path.join(bindir, "revq")
+        shutil.copy(REVQ, exe)
+        os.makedirs(os.path.join(self.home, ".claude"))
+        env = dict(self.env, PATH="/usr/bin:/bin")
+        subprocess.run([sys.executable, exe, "setup"], env=env, check=True, stdout=subprocess.DEVNULL)
+        settings = json.load(open(os.path.join(self.home, ".claude", "settings.json")))
+        cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn("'", cmd)
+        r = subprocess.run(["/bin/sh", "-c", cmd], env=env, cwd=self.dir, universal_newlines=True,
+                           input=json.dumps({"hook_event_name": "Stop", "cwd": self.dir}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_adopts_identical_hook_from_older_setup(self):
+        claude = os.path.join(self.home, ".claude")
+        os.makedirs(claude)
+        cmd = revq_mod.revq_command()
+        with open(os.path.join(claude, "settings.json"), "w") as f:
+            json.dump({"hooks": {"Stop": [{"hooks": [revq_mod.hook_entry(cmd)]}]}}, f)
+        self.revq("setup")
+        self.revq("setup", "--uninstall")
+        self.assertNotIn("hooks", json.load(open(os.path.join(claude, "settings.json"))))
 
 
 class TestParsing(unittest.TestCase):
@@ -386,8 +482,14 @@ class TestParsing(unittest.TestCase):
             revq_mod.extract_payload("no json here {")
 
     def test_generated_agy_entry_parses_without_tomllib(self):
-        line = "cmd = %s" % revq_mod.toml_str(revq_mod.AGY_CMD)
-        self.assertEqual(revq_mod._toml_value(line.split("= ", 1)[1]), revq_mod.AGY_CMD)
+        text = "[[reviewer]]\ncmd = %s  # trailing comment\n" % revq_mod.toml_str(revq_mod.AGY_CMD)
+        self.assertEqual(revq_mod.parse_toml_subset(text)["reviewer"][0]["cmd"], revq_mod.AGY_CMD)
+
+    def test_fallback_parser_escaped_quotes_and_hash(self):
+        cfg = revq_mod.parse_toml_subset('cmd = "a \\"b # c\\" d" # comment\nx = 1\n')
+        self.assertEqual(cfg["cmd"], 'a "b # c" d')
+        cfg = revq_mod.parse_toml_subset('cmd = "odd \\" quote # not a comment"\n')
+        self.assertEqual(cfg["cmd"], 'odd " quote # not a comment')
 
     def test_toml_subset(self):
         cfg = revq_mod.parse_toml('a = 1 # c\nb = ["x", "y"]\n[[reviewer]]\nname = "n"\ncmd = \'a "b" # c\'\n')

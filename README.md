@@ -28,7 +28,7 @@ revq setup
 | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` | a short marked block: how to act on `revq gate` and how to review with `revq review` (`GEMINI.md` is read by both agy and Gemini CLI) |
 | `~/.claude/skills/revq/`, `~/.codex/skills/revq/`, `~/.gemini/config/skills/revq/` (agy) | a `revq` skill |
 
-`revq setup --uninstall` removes all of these except your config and rules.
+`revq setup --uninstall` removes all of these except your config and rules. It removes only the Stop hook that setup itself added, which is recorded in `~/.config/revq/installed.json`. A revq hook you added yourself is left alone.
 
 The Stop hook applies to every Claude Code session, but it does nothing unless review is enabled for that branch. In other repositories it takes about 0.2 s, writes nothing, and never blocks on its own errors.
 
@@ -83,7 +83,7 @@ You don't paste prompts. revq builds the review prompt itself: the diff, changes
 `revq config` shows which files apply. Layers, with the last one winning:
 
 1. `~/.config/revq/config.toml`: personal defaults
-2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`)
+2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`). This file comes from whoever wrote the repository. Until you run `revq trust`, it may set only `max_rounds`, `block_on`, `wait_timeout`, `reviewer_timeout` and `max_diff_chars`. Reviewer commands and `auto_enable` from it are ignored, so a cloned repository can't make your global hook run its own commands. Trust applies to the exact file contents, so any change to the file requires `revq trust` again. `revq init` trusts the file it writes.
 3. `.git/revq/config.toml`: personal overrides for one repository (`revq config --path repo-local`)
 
 All `review.md` files that exist are used together, from the matching places (`~/.config/revq/`, `.revq/`, `.git/revq/`).
@@ -106,20 +106,25 @@ The entry that `revq setup` writes for agy:
 ```toml
 [[reviewer]]
 name = "agy"
-cmd = "agy --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p \"$(cat)\""
+cmd = "agy --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p 'Read this file and carry out the code review task it describes, ending with the json block it asks for: '{prompt_file}"
 prompt_extra = "Shell commands are disabled for you: rely on the diff included below and read files directly."
 ```
 
-agy's headless mode doesn't read stdin, so the prompt is passed as an argument with `"$(cat)"`. In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
+agy's headless mode doesn't read stdin, and Linux limits how long a single command-line argument can be, so agy reads the prompt from the file revq saves (`{prompt_file}`). In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
 
-A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. `{out}` is replaced by the path of a file to read the answer from; without it, stdout is used. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
+A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. Placeholders, substituted already shell-quoted:
+- `{prompt_file}`: the saved prompt, for CLIs that can't read stdin.
+- `{out}`: a file to read the answer from; without it, stdout is used.
+- `{worktree}`: the reviewer's worktree.
+
+Per-reviewer keys: `prompt_extra`, `max_diff_chars`, `timeout`, `enabled`. A reviewer runs with `REVQ_REVIEWER=<name>` set, which turns the gate off inside it.
 
 ## Commands
 
 ```
 revq setup [--dry-run|--uninstall]     one-time personal install
 revq enable|disable [--repo | --auto PATTERN | --branch B]
-revq status | config | guide
+revq status | config | guide | trust [--revoke]
 revq gate                              hook or manual: review HEAD if needed, block on open findings
 revq request [--wait] | wait [R3]
 revq list [--all] [-v] [--json] | show F3
@@ -145,11 +150,12 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 25 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer. They cover:
+- 34 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
-  - the gate failing open.
+  - the gate failing open;
+  - committed config not being trusted by default, uninstall removing only what setup added, and the fallback config reader.
 - Real reviews with **Codex** (codex-cli 0.172) and **agy** (1.5.27). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
 
 Not yet verified:

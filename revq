@@ -12,6 +12,7 @@ Run `revq guide` for the agent-facing protocol, `revq --help` for commands.
 import argparse
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from contextlib import contextmanager
 
 VERSION = "0.2.0"
@@ -91,7 +93,7 @@ def revq_command():
     found = shutil.which("revq")
     if found and os.path.realpath(found) == self_path():
         return "revq"
-    return self_path()
+    return shlex.quote(self_path())
 
 
 # --------------------------------------------------------------------------
@@ -99,10 +101,14 @@ def revq_command():
 
 
 def _strip_comment(line):
-    out, quote = [], None
+    out, quote, escaped = [], None, False
     for ch in line:
         if quote:
-            if ch == quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
                 quote = None
         elif ch in "\"'":
             quote = ch
@@ -132,7 +138,12 @@ def parse_toml(text, where="config"):
         import tomllib  # Python 3.11+
         return tomllib.loads(text)
     except ImportError:
-        pass
+        return parse_toml_subset(text, where)
+
+
+def parse_toml_subset(text, where="config"):
+    """Fallback for Python < 3.11: single-line keys, tables, arrays of tables, strings, numbers,
+    booleans and JSON-compatible arrays."""
     root, cur = {}, None
     cur = root
     for n, raw in enumerate(text.splitlines(), 1):
@@ -179,20 +190,49 @@ def rules_layers(repo):
     return layers
 
 
+# Keys a committed (repository-supplied) .revq.toml may set without `revq trust`. Everything else,
+# notably reviewer commands and auto_enable, could make the global hook run code chosen by whoever
+# wrote the repository, so it needs explicit local trust of that exact file content.
+SAFE_COMMITTED_KEYS = {"max_rounds", "block_on", "wait_timeout", "reviewer_timeout", "max_diff_chars"}
+
+
+def file_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
 def load_config(repo):
     cfg = dict(DEFAULT_CONFIG)
     cfg["_sources"] = []
+    cfg["_untrusted"] = None
+    trusted = repo.state().trusted if repo is not None else set()
     for label, path in config_layers(repo):
         if os.path.exists(path):
             with open(path) as f:
                 layer = parse_toml(f.read(), where=path)
+            if label == "committed" and file_hash(path) not in trusted:
+                ignored = sorted(k for k in layer if k not in SAFE_COMMITTED_KEYS)
+                for k in ignored:
+                    layer.pop(k)
+                if ignored:
+                    cfg["_untrusted"] = (path, ignored)
             for r in layer.get("reviewer", []):
                 if "name" not in r or "cmd" not in r:
                     die("%s: every [[reviewer]] needs name and cmd" % path)
             cfg.update(layer)  # a layer that defines [[reviewer]] replaces the whole list
             cfg["_sources"].append(path)
     cfg["reviewer"] = [r for r in cfg.get("reviewer", []) if r.get("enabled", True)]
+    if str(cfg.get("base") or "").startswith("-"):
+        die("config: base must be a branch or ref name")
     return cfg
+
+
+def untrusted_note(cfg):
+    if not cfg.get("_untrusted"):
+        return None
+    path, keys = cfg["_untrusted"]
+    return ("%s is committed in the repository and not trusted here, so its %s setting(s) are ignored. "
+            "Review it, then run `revq trust` to use it." % (path, ", ".join(keys)))
 
 
 def load_rules(repo):
@@ -241,26 +281,37 @@ class Repo(object):
         return self.branch() or "ws:" + self.root
 
     def worktree_paths(self):
-        out = self.git(["worktree", "list", "--porcelain"], check=False)
-        return [l[len("worktree "):] for l in out.splitlines() if l.startswith("worktree ")]
+        out = self.git(["worktree", "list", "--porcelain", "-z"], check=False)
+        return [f[len("worktree "):] for f in out.split("\0") if f.startswith("worktree ")]
 
     def resolve(self, rev):
         return self.git(["rev-parse", "--verify", rev + "^{commit}"])
 
     def dirty(self):
         """Uncommitted changes, ignoring other worktrees nested inside this one."""
-        out = self.git(["status", "--porcelain", "--untracked-files=all"])
+        def nfc(p):
+            return unicodedata.normalize("NFC", p)
+
+        root = nfc(os.path.realpath(self.root))
         nested = []
         for p in self.worktree_paths():
-            rp = os.path.realpath(p)
-            if rp != os.path.realpath(self.root) and rp.startswith(os.path.realpath(self.root) + os.sep):
-                nested.append(os.path.relpath(rp, os.path.realpath(self.root)))
-        keep = []
-        for line in out.splitlines():
-            path = line[3:].strip('"').rstrip("/")
-            if line.startswith("??") and any(path == n or path.startswith(n + "/") for n in nested):
+            rp = nfc(os.path.realpath(p))
+            if rp != root and rp.startswith(root + os.sep):
+                nested.append(os.path.relpath(rp, root))
+        # -z: paths are NUL-terminated and never C-quoted; renames carry a second (source) path.
+        fields = self.git(["status", "--porcelain", "-z", "--untracked-files=all"]).split("\0")
+        keep, i = [], 0
+        while i < len(fields):
+            entry = fields[i]
+            i += 1
+            if not entry:
                 continue
-            keep.append(line)
+            xy, path = entry[:2], nfc(entry[3:]).rstrip("/")
+            if xy[0] in "RC":
+                i += 1
+            if xy == "??" and any(path == n or path.startswith(n + "/") for n in nested):
+                continue
+            keep.append("%s %s" % (xy, path))
         return "\n".join(keep)
 
     def base_names(self, cfg):
@@ -346,6 +397,7 @@ class State(object):
         self.enabled = {}
         self.enabled_ts = {}
         self.auto = []
+        self.trusted = set()
         for ev in events:
             getattr(self, "_on_" + ev.get("type", "").replace(".", "_"), lambda e: None)(ev)
 
@@ -356,6 +408,12 @@ class State(object):
 
     def _on_branch_disabled(self, ev):
         self.enabled[ev["branch"]] = False
+
+    def _on_repo_trusted(self, ev):
+        self.trusted.add(ev["hash"])
+
+    def _on_repo_untrusted(self, ev):
+        self.trusted.discard(ev["hash"])
 
     def _on_auto_enabled(self, ev):
         if ev["pattern"] not in self.auto:
@@ -618,13 +676,13 @@ def capped(text, limit, what):
     return text[:limit] + "\n\n[... %s truncated at %d chars; inspect the rest with git ...]\n" % (what, limit)
 
 
-def build_prompt(repo, cfg, branch, sha, reviewer, where):
+def build_prompt(repo, cfg, branch, sha, reviewer, where, limit=None):
     st = repo.state()
     base_ref = repo.base_ref(cfg)
     base = repo.git(["merge-base", base_ref, sha], check=False) if base_ref else ""
     if not base or base == sha:
         base = repo.git(["rev-parse", "--verify", "--quiet", sha + "~1"], check=False)
-    limit = int(cfg.get("max_diff_chars", 150000))
+    limit = int(limit or cfg.get("max_diff_chars", 150000))
     parts = [PROMPT_HEAD.format(repo=os.path.basename(repo.root), branch=branch or "(detached)",
                                 sha=sha, where=where)]
 
@@ -729,10 +787,12 @@ def run_reviewer(repo, rid, name):
         where = "Your working directory is a snapshot of that commit."
         if rcfg.get("prompt_extra"):
             where += "\n" + rcfg["prompt_extra"].strip()
-        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name, where)
-        with open(os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name)), "w") as f:
+        prompt = build_prompt(repo, cfg, r["branch"], r["sha"], name, where, rcfg.get("max_diff_chars"))
+        prompt_file = os.path.join(repo.store, "runs", "%s-%s.prompt.md" % (rid, name))
+        with open(prompt_file, "w") as f:
             f.write(prompt)
-        cmd = rcfg["cmd"].replace("{out}", out_path).replace("{worktree}", wt)
+        cmd = (rcfg["cmd"].replace("{out}", shlex.quote(out_path)).replace("{worktree}", shlex.quote(wt))
+               .replace("{prompt_file}", shlex.quote(prompt_file)))
         env = dict(os.environ, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"])
         env.pop("CLAUDECODE", None)
         timeout = int(rcfg.get("timeout", cfg.get("reviewer_timeout", 1200)))
@@ -1009,6 +1069,8 @@ def cmd_status(a):
     print("Auto:      %s" % (", ".join(auto) or "none"))
     print("Reviewers: %s" % (", ".join(r["name"] for r in cfg["reviewer"]) or "none"))
     print("Config:    %s" % (", ".join(cfg["_sources"]) or "defaults only"))
+    if untrusted_note(cfg):
+        print("Warning:   " + untrusted_note(cfg))
     rs = st.branch_reviews(b)
     print("Rounds:    %d of %d" % (len(rs), int(cfg["max_rounds"])))
     counts = {}
@@ -1123,7 +1185,8 @@ def gate(a, hook, fmt, g):
         return g.allow(None if fmt == "hook" else "no commits yet; nothing to review.")
     cmd = revq_command()
     if not cfg["reviewer"]:
-        return g.allow("no reviewers configured (`%s config`); skipping review." % cmd)
+        return g.allow("no reviewers configured (`%s config`); skipping review.%s" % (
+            cmd, (" " + untrusted_note(cfg)) if untrusted_note(cfg) else ""))
 
     if repo.dirty():
         return g.block("revq: you have uncommitted changes. Commit your work (or add stray files to "
@@ -1267,7 +1330,8 @@ Examples:
 
 
 AGY_CMD = ('agy --settings \'{"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)"]}}\' '
-           '-p "$(cat)"')
+           '-p \'Read this file and carry out the code review task it describes, ending with the json block it '
+           'asks for: \'{prompt_file}')
 AGY_NOTE = "Shell commands are disabled for you: rely on the diff included below and read files directly."
 
 
@@ -1277,8 +1341,8 @@ def toml_reviewers():
     if shutil.which("codex"):
         found.append(('codex', 'codex exec --sandbox read-only --skip-git-repo-check --ephemeral -o {out} -', True, None))
     if shutil.which("agy"):
-        # Antigravity CLI. Read-only via permission rules (deny beats allow); its headless mode
-        # does not read stdin, so the prompt is passed as an argument.
+        # Antigravity CLI. Read-only via permission rules (deny beats allow). Its headless mode does
+        # not read stdin, and one huge argv breaks on Linux, so it reads the saved prompt file.
         found.append(("agy", AGY_CMD, True, AGY_NOTE))
     if shutil.which("gemini"):
         found.append(('gemini', 'gemini --approval-mode plan --skip-trust -p "Do the review task given on stdin."',
@@ -1351,6 +1415,10 @@ def backup_once(path):
         shutil.copy2(path, path + ".revq-bak")
 
 
+def hook_entry(command):
+    return {"type": "command", "command": command + " gate", "timeout": 1800}
+
+
 def install_claude_hook(path, command, backup=False):
     data = {}
     if os.path.exists(path):
@@ -1364,7 +1432,7 @@ def install_claude_hook(path, command, backup=False):
         for h in group.get("hooks", []):
             if "revq" in h.get("command", "") and " gate" in h.get("command", ""):
                 return False
-    stop.append({"hooks": [{"type": "command", "command": command + " gate", "timeout": 1800}]})
+    stop.append({"hooks": [hook_entry(command)]})
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if backup:
         backup_once(path)
@@ -1374,7 +1442,8 @@ def install_claude_hook(path, command, backup=False):
     return True
 
 
-def remove_claude_hook(path):
+def remove_claude_hook(path, command):
+    """Remove only Stop hook entries whose command is exactly `command`."""
     if not os.path.exists(path):
         return False
     with open(path) as f:
@@ -1388,7 +1457,7 @@ def remove_claude_hook(path):
     changed = False
     for group in list(stop):
         hs = group.get("hooks", [])
-        keep = [h for h in hs if not ("revq" in h.get("command", "") and h.get("command", "").endswith(" gate"))]
+        keep = [h for h in hs if h.get("command") != command]
         if len(keep) != len(hs):
             changed = True
             if keep:
@@ -1459,6 +1528,55 @@ def harness_targets(home):
     return out
 
 
+def install_record_path():
+    return os.path.join(global_dir(), "installed.json")
+
+
+def read_install_record():
+    try:
+        with open(install_record_path()) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_install_record(rec):
+    os.makedirs(global_dir(), exist_ok=True)
+    with open(install_record_path(), "w") as f:
+        json.dump(rec, f, indent=2)
+        f.write("\n")
+
+
+def setup_claude_hook(settings, cmd):
+    """Install the Stop hook and record exactly what was added, so uninstall removes only that.
+    An existing entry identical to what setup writes is adopted (earlier versions kept no record)."""
+    rec = read_install_record()
+    entry = hook_entry(cmd)
+    existing = []
+    if os.path.exists(settings):
+        try:
+            with open(settings) as f:
+                data = json.load(f)
+            existing = [h for g in data.get("hooks", {}).get("Stop", []) for h in g.get("hooks", [])]
+        except ValueError:
+            pass
+    added = install_claude_hook(settings, cmd, backup=True)
+    if added or entry in existing:
+        rec["claude_hook"] = {"settings": settings, "command": entry["command"]}
+        write_install_record(rec)
+    return added
+
+
+def uninstall_claude_hook():
+    rec = read_install_record()
+    h = rec.pop("claude_hook", None)
+    if not h:
+        return False
+    changed = remove_claude_hook(h["settings"], h["command"])
+    write_install_record(rec)
+    return changed
+
+
 def cmd_setup(a):
     """Machine-wide, personal install: nothing is written into any repository."""
     home = os.path.expanduser("~")
@@ -1480,8 +1598,7 @@ def cmd_setup(a):
                 sk = os.path.join(skills, "revq", "SKILL.md")
                 do("remove " + os.path.dirname(sk), remove_skill, sk)
             if hook:
-                do("remove Stop hook from ~/.claude/settings.json", remove_claude_hook,
-                   os.path.join(home, ".claude", "settings.json"))
+                do("remove the Stop hook that setup added to ~/.claude/settings.json", uninstall_claude_hook)
         print("\n".join("  " + x for x in actions))
         print("\nKept %s (your config and rules) and all review data in each repository's .git/revq." % gdir)
         return 0
@@ -1496,7 +1613,7 @@ def cmd_setup(a):
         if hook and not a.no_hook:
             impl = IMPL_HOOK
             do("add Stop hook `%s gate` to ~/.claude/settings.json (backup: settings.json.revq-bak)" % cmd,
-               install_claude_hook, os.path.join(home, ".claude", "settings.json"), cmd, True)
+               setup_claude_hook, os.path.join(home, ".claude", "settings.json"), cmd)
         else:
             impl = IMPL_MANUAL
         do("add %s instructions to %s" % (harness, instr), upsert_block, instr,
@@ -1543,6 +1660,8 @@ def cmd_config(a):
         print(rl[a.path] if a.rules else layers[a.path])
         return 0
     cfg = load_config(repo)
+    if untrusted_note(cfg):
+        print("Warning: " + untrusted_note(cfg) + "\n")
     print("Config files (later wins):")
     for label_, path in config_layers(repo):
         print("  %-10s %s%s" % (label_, path, "" if os.path.exists(path) else "  (none)"))
@@ -1564,6 +1683,33 @@ def cmd_config(a):
 
 
 
+def cmd_trust(a):
+    repo = get_repo()
+    path = os.path.join(repo.root, ".revq.toml")
+    if not os.path.exists(path):
+        die("no committed .revq.toml in this checkout")
+    h = file_hash(path)
+    if a.revoke:
+        repo.append({"type": "repo.untrusted", "hash": h})
+        print("No longer trusting this version of %s." % path)
+        return 0
+    with open(path) as f:
+        layer = parse_toml(f.read(), where=path)
+    risky = dict((k, v) for k, v in layer.items() if k not in SAFE_COMMITTED_KEYS)
+    repo.append({"type": "repo.trusted", "hash": h})
+    print("Trusted this exact version of %s (sha256 %s)." % (path, h[:12]))
+    if risky:
+        print("It can now set:")
+        for k, v in sorted(risky.items()):
+            if k == "reviewer":
+                for r in v:
+                    print("  reviewer %s: %s" % (r.get("name"), r.get("cmd")))
+            else:
+                print("  %s = %s" % (k, json.dumps(v)))
+    print("Any change to the file needs `revq trust` again.")
+    return 0
+
+
 def cmd_init(a):
     repo = get_repo()
     root = repo.root
@@ -1573,7 +1719,10 @@ def cmd_init(a):
     def note(changed, what):
         done.append(("updated " if changed else "unchanged ") + what)
 
-    note(write_if_missing(os.path.join(root, ".revq.toml"), default_toml()), ".revq.toml")
+    wrote = write_if_missing(os.path.join(root, ".revq.toml"), default_toml())
+    note(wrote, ".revq.toml")
+    if wrote:  # you wrote it, so you trust it
+        repo.append({"type": "repo.trusted", "hash": file_hash(os.path.join(root, ".revq.toml"))})
     note(write_if_missing(os.path.join(root, ".revq", "review.md"), REVIEW_MD), ".revq/review.md")
     note(upsert_block(os.path.join(root, "AGENTS.md"), AGENTS_BLOCK), "AGENTS.md")
 
@@ -1671,6 +1820,10 @@ def main(argv=None):
     s.add_argument("--path", metavar="LAYER", help="print the path of a layer: global, committed or repo-local")
     s.add_argument("--rules", action="store_true", help="with --path: the review rules file instead")
     s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("trust", help="allow this repository's committed .revq.toml to set reviewers/auto_enable")
+    s.add_argument("--revoke", action="store_true")
+    s.set_defaults(fn=cmd_trust)
 
     s = sub.add_parser("init", help="for teams: write committed config and adapters into this repository")
     s.add_argument("--no-hook", action="store_true", help="do not install the Claude Code Stop hook")
