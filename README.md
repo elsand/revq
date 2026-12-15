@@ -51,6 +51,51 @@ These choices are stored in the repository's `.git/revq/`, so they apply to all 
 
 When the queue is clean, push. `revq export` writes a markdown summary you can paste into the PR.
 
+## Reviewing GitHub PRs
+
+For pull requests by others. Needs the [GitHub CLI](https://cli.github.com), signed in.
+
+```bash
+revq pr review 123        # run the reviewers, check their findings, write them to a file
+revq pr post 123          # preview, confirm, and create a draft review with inline comments
+```
+
+The PR can be a number (inside a clone), `owner/repo#123` or a URL. Outside a clone of that repository, revq makes its own in `~/.cache/revq/repos/`. Your branches and working tree are never touched.
+
+**1. Review.** Each reviewer in `pr.reviewers` reviews the whole PR independently. Then one more run, `pr.checker`, reads the code for every finding, merges duplicates, and marks each as confirmed, uncertain or rejected, with a reason. It also sees the PR's existing review threads and marks points that were already raised. Nothing is sent to GitHub.
+
+If a reviewer fails, the others continue and the file says which review is missing. Run the same command again to run only what is missing, then check again. `--fresh` redoes everything, `--reviewer NAME` picks reviewers, and `--no-check` skips the checker.
+
+**2. Edit.** The findings are in `~/.local/share/revq/pr/<owner>/<repo>/<n>.md`:
+
+```markdown
+event: draft
+
+## Summary
+
+Text that opens the review.
+
+## [x] C1 major src/app.py:42-45
+<!-- agy, codex | confirmed: the caller never checks for None (src/main.py:17) -->
+
+The text that gets posted as the inline comment.
+
+## [ ] C2 minor src/util.py:10
+<!-- claude | rejected: handled in src/util.py:31 -->
+
+...
+```
+
+Only confirmed findings that nobody has raised before start ticked. Change any text, tick or untick comments, change the path or lines in a heading, or add sections of your own. HTML comments and the severity aren't posted. `revq pr show 123` lists the result. A new review never overwrites a file you edited or posted; it keeps the old one under a name with the time in it.
+
+**3. Post.** By default this creates a *draft* (pending) review that only you can see. Press "Submit review" on GitHub to publish it. `--event comment|request-changes|approve` publishes directly, `--as USER` posts from another signed-in `gh` account, and `--dry-run` only shows the preview.
+
+- GitHub accepts inline comments only on lines shown in the diff. Comments on other code go in the review text, with a link.
+- GitHub allows one draft review per person per PR. If you already have one, revq stops and leaves it alone.
+- You get a warning if the PR has new commits, is closed, or the file was already posted.
+
+**Untrusted code.** Coding agents load settings from the folder they run in, so a PR could add for example a `.claude/settings.json` with a hook that runs commands on your machine. In PR snapshots, revq replaces agent configuration and instruction files (`.claude/`, `.codex/`, `.gemini/`, `.agents/`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and similar, at any depth) with the base branch's version, and it doesn't run the repository's git hooks. The Claude commands that `revq setup` writes also use `--restricted`. Reviewer commands should always be read-only. A PR's text and code can still try to mislead a reviewer, so read the findings before you post them. Codex and agy can also read files outside the snapshot (they can't change any), so don't keep secrets in plain files if you review PRs from strangers.
+
 ## Workspaces and worktrees
 
 Harnesses usually give each session its own git worktree. revq is built for that:
@@ -83,7 +128,7 @@ You don't paste prompts. revq builds the review prompt itself: the diff, changes
 `revq config` shows which files apply. Layers, with the last one winning:
 
 1. `~/.config/revq/config.toml`: personal defaults
-2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`). This file comes from whoever wrote the repository. Until you run `revq trust`, it may set only `max_rounds`, `block_on`, `wait_timeout` and `reviewer_timeout`. Reviewer commands and `auto_enable` from it are ignored, so a cloned repository can't make your global hook run its own commands. Trust applies to the exact file contents, so any change to the file requires `revq trust` again. `revq init` trusts the file it writes.
+2. `.revq.toml` in the repository: optional, only for teams that want committed config (`revq init`). This file comes from whoever wrote the repository. Until you run `revq trust`, it may set only `max_rounds`, `block_on`, `wait_timeout` and `reviewer_timeout`. Reviewer commands, `auto_enable` and `[pr]` from it are ignored, so a cloned repository can't make your global hook run its own commands. Trust applies to the exact file contents, so any change to the file requires `revq trust` again. `revq init` trusts the file it writes.
 3. `.git/revq/config.toml`: personal overrides for one repository (`revq config --path repo-local`)
 
 All `review.md` files that exist are used together, from the matching places (`~/.config/revq/`, `.revq/`, `.git/revq/`).
@@ -95,6 +140,11 @@ wait_timeout = 1500        # seconds the gate waits for reviewers
 reviewer_timeout = 1200    # per reviewer
 # base = "main"
 # auto_enable = ["claude/*"]   # in the global file this applies to every repository
+
+[pr]                       # `revq pr review`; merged key by key across layers
+reviewers = ["codex", "agy", "claude"]   # by name, also entries with enabled = false
+checker = "checker"        # the entry that merges and checks the findings
+# dir = "~/.local/share/revq/pr"
 
 [[reviewer]]
 name = "codex"
@@ -113,7 +163,7 @@ diff_file = true
 
 agy's headless mode doesn't read stdin, and Linux limits how long a single command-line argument can be, so agy reads the prompt from the file revq saves (`{prompt_file}`). In agy, deny rules win over allow rules. Without the deny rules, headless agy can create files and run commands such as `touch`. `prompt_extra` adds a reviewer-specific note to the prompt.
 
-A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. Placeholders, substituted already shell-quoted. Bare `{x}`, `"{x}"` and `'{x}'` all work:
+A layer that defines `[[reviewer]]` entries replaces the reviewer list from earlier layers. (`[pr]` can still name entries from those.) `cmd` runs through `/bin/sh` in the reviewer's worktree with the prompt on stdin. Placeholders, substituted already shell-quoted. Bare `{x}`, `"{x}"` and `'{x}'` all work:
 - `{prompt_file}`: the saved prompt, for CLIs that can't read stdin.
 - `{out}`: a file to read the answer from; without it, stdout is used.
 - `{worktree}`: the reviewer's worktree.
@@ -144,6 +194,7 @@ revq comment F3 "text" | reopen F3
 revq review --reviewer NAME            print a review task (interactive reviewers)
 revq submit --reviewer NAME            record a result (stdin: JSON, or text with a json block)
 revq export | log
+revq pr review|show|post PR            review a GitHub pull request, then post the edited findings
 revq init                              teams only: committed config and adapters in the repository
 ```
 
@@ -153,7 +204,7 @@ revq init                              teams only: committed config and adapters
 
 - **Storage.** An append-only JSONL event log in `$(git rev-parse --git-common-dir)/revq/`, with writes guarded by `flock`. State is rebuilt by replaying the log, so parallel reviewers can't overwrite each other, and `revq log` is a full audit trail.
 - **Frozen snapshots.** Reviewers see the commit, not the implementer's work in progress.
-- **Deduplication.** A finding with the same file and title as an open one is dropped. A "not fixed" verdict reopens the original finding.
+- **Deduplication.** A finding with the same file and title as an open one is dropped. A "not fixed" verdict reopens the original finding. In PR reviews every finding is kept, and the checker merges them.
 - **Fails open.** If reviewers fail, time out, or aren't configured, or the config is broken, the gate lets the agent finish and says why. Only open findings block.
 - **Per-run logs.** Each run's prompt and output are in `.git/revq/runs/`.
 
@@ -161,7 +212,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 51 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 67 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;
@@ -169,11 +220,14 @@ This is a prototype. Tested:
   - committed config not being trusted by default;
   - setup never changing an existing revq hook, and uninstall removing only the exact entry setup added;
   - filenames that aren't valid UTF-8;
-  - the fallback config reader.
+  - the fallback config reader;
+  - `revq pr` with a fake `gh`: merging and checking, retries, the findings file, what exactly is sent, and PRs that bring their own agent configuration.
 - Real reviews with **Codex** (codex-cli 0.172), **agy** (1.5.27) and **Claude Code** (2.1.311). Both found the planted bugs. agy also recognised findings Codex had already filed and didn't report them again. agy's read-only permission rules were checked: creating files, editing files and running commands were all denied.
+- `revq pr` on real pull requests with all three reviewers and the checker, and a draft review posted to a test PR. A planted `.claude/settings.json` hook ran with plain `claude -p`, but not with `--restricted`.
 
 Not yet verified:
 
+- Whether GitHub's "Submit review" dialog keeps the summary of a draft that revq created.
 - An agy stop hook (agy has hooks; it currently follows the GEMINI.md instruction).
 - Whether `~/.codex/skills` is picked up.
 - A Codex stop hook (Codex has hooks; revq relies on the AGENTS.md instruction for now).
