@@ -39,7 +39,7 @@ DEFAULT_CONFIG = {
     "reviewer_timeout": 1200,
     "base": "",
     "auto_enable": [],
-    "pr": {"reviewers": [], "checker": "", "dir": ""},
+    "pr": {"reviewers": [], "checker": "", "dir": "", "found_by": True},
     "reviewer": [],
 }
 
@@ -469,7 +469,8 @@ class State(object):
         if r:
             r["runs"].setdefault(ev["reviewer"], {}).update(
                 state="done" if ev.get("ok") else "failed", error=ev.get("error"),
-                added=ev.get("added", []), summary=ev.get("summary", ""), finished=ev["ts"])
+                added=ev.get("added", []), summary=ev.get("summary", ""), agent=ev.get("agent", ""),
+                finished=ev["ts"])
 
     def _on_finding_created(self, ev):
         f = dict(ev)
@@ -921,8 +922,52 @@ def reset_agent_files(wt, base):
 NO_HOOKS = ["-c", "core.hooksPath=/dev/null"]
 
 
+HARNESSES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity", "gemini": "Gemini CLI"}
+
+
+def describe_agent(rcfg, stderr=""):
+    """The harness and, where it can be told, the model and effort behind a reviewer, for readers of its
+    findings: "Codex with gpt-6 (medium)". The entry's `label` wins."""
+    if rcfg.get("label"):
+        return str(rcfg["label"])
+    try:
+        argv = shlex.split(rcfg["cmd"])
+    except ValueError:
+        argv = []
+    harness = os.path.basename(argv[0]) if argv else ""
+    if harness not in HARNESSES:
+        return rcfg["name"]
+
+    def flag(*names):
+        for i, a in enumerate(argv):
+            if a in names and i + 1 < len(argv):
+                return argv[i + 1]
+            for n in names:
+                if n.startswith("--") and a.startswith(n + "="):
+                    return a[len(n) + 1:]
+        return ""
+
+    model, effort = flag("--model", "-m"), flag("--effort")
+    if harness == "codex":  # it prints what it uses, also when that comes from its own config
+        for line in stderr.splitlines()[:60]:
+            key, _, value = line.partition(": ")
+            if key == "model":
+                model = value.strip()
+            elif key == "reasoning effort":
+                effort = value.strip()
+                break
+    elif harness == "agy" and not model:
+        try:
+            with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), encoding="utf-8") as f:
+                model = str(json.load(f).get("model") or "")
+        except (OSError, ValueError, AttributeError):
+            pass
+    return HARNESSES[harness] + (" with %s" % one_line(model, 80) if model else "") + (
+        " (%s)" % effort if effort else "")
+
+
 def run_agent(repo, cfg, rcfg, tag, sha, env, make_prompt, pr=None, log=print):
-    """Run one headless agent in a temporary worktree at sha and return its answer.
+    """Run one headless agent in a temporary worktree at sha and return its answer and describe_agent().
     make_prompt(where, diff_prefix) builds its task."""
     name = rcfg["name"]
     wt = os.path.join(repo.store, "wt", tag)
@@ -974,7 +1019,7 @@ def run_agent(repo, cfg, rcfg, tag, sha, env, make_prompt, pr=None, log=print):
         if p.returncode != 0 and not text.strip():
             tail = " | ".join(l.strip() for l in stderr.strip().splitlines()[-3:])
             raise RuntimeError("reviewer exited %d with no output%s" % (p.returncode, (": " + tail[:400]) if tail else ""))
-        return text
+        return text, describe_agent(rcfg, stderr)
     finally:
         repo.git(["worktree", "remove", "--force", wt], check=False)
         try:
@@ -1000,14 +1045,14 @@ def run_reviewer(repo, rid, name):
     repo.append({"type": "review.started", "rid": rid, "reviewer": name, "pid": os.getpid(),
                  "worktree": os.path.join(repo.store, "wt", tag)})
     try:
-        text = run_agent(repo, cfg, rcfg, tag, r["sha"],
+        text, agent = run_agent(repo, cfg, rcfg, tag, r["sha"],
                          reviewer_env(rcfg, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=r["sha"]),
                          lambda where, diff_prefix: build_prompt(repo, cfg, r["branch"], r["sha"], name, where,
                                                                  diff_prefix, pr),
                          pr=pr, log=log)
         payload = extract_payload(text)
         added, nv, skipped = record_result(repo, payload, name, r["branch"], r["sha"], rid, independent=bool(pr))
-        repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": True, "added": added,
+        repo.append({"type": "review.completed", "rid": rid, "reviewer": name, "ok": True, "added": added, "agent": agent,
                      "verdicts": nv, "skipped": len(skipped), "summary": str(payload.get("summary", ""))[:2000]})
         return 0
     except Exception as e:  # noqa: BLE001 - record any failure so waiters don't hang
@@ -1811,7 +1856,7 @@ def run_checker(repo, cfg, pr, rid, findings):
     print("Checking %d finding(s) with %s..." % (len(findings), name), flush=True)
     try:
         with open(log_path, "w", encoding="utf-8", errors="backslashreplace") as lf:
-            text = run_agent(repo, cfg, rcfg, tag, pr["head"],
+            text, _ = run_agent(repo, cfg, rcfg, tag, pr["head"],
                              reviewer_env(rcfg, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=pr["head"]),
                              lambda where, diff_prefix: check_prompt(repo, pr, findings, threads, where, diff_prefix),
                              pr=pr, log=lambda t: print(t, file=lf, flush=True))
@@ -1851,8 +1896,9 @@ def note(c):
 def render_pr_file(meta):
     out = ["# Review of %s#%d" % (meta["repo"], meta["number"]), "",
            "<!-- %s -->" % comment_text(meta["title"]),
-           "<!-- revq commit=%s. Change [x] to [ ] to skip a comment. Edit any text, and the path or lines in a "
-           "heading. HTML comments are never posted. -->" % meta["head"]]
+           "<!-- revq commit=%s. Change [x] to [ ] to skip a comment. Edit any text, and the severity, path or "
+           "lines in a heading. The severity opens the posted comment; remove it to leave it out. HTML comments are "
+           "never posted. -->" % meta["head"]]
     for problem in meta["problems"]:
         out.append("<!-- NOTE: %s -->" % comment_text(problem))
     out += ["", "event: draft", "", "## Summary"]
@@ -2009,9 +2055,29 @@ def place(c, hunks):
     return None
 
 
-def build_review(meta, doc, event):
-    """The request for GitHub's create-review API, and which comments ended up in its text."""
+def with_severity(c):
+    """The comment's text, opened with the severity from its heading ("**Major:** ...")."""
+    sev, body = c["severity"], c["body"]
+    if not sev or re.match(r"[*_(\[]*(%s)[*_)\]]*[ \t]*:" % "|".join(SEVERITIES), body, re.I):
+        return body
+    # Code blocks, lists, quotes, tables and headings only work at the start of a line.
+    block = re.match(r"```|~~~|[#>|]|[-*+][ \t]|\d+[.)][ \t]", body)
+    return "**%s:**%s%s" % (sev.capitalize(), "\n\n" if block else " ", body)
+
+
+def build_review(meta, doc, event, agents=None):
+    """The request for GitHub's create-review API, and which comments ended up in its text. agents:
+    {reviewer: description}, to say below each comment who found it."""
     inline, outside = [], []
+    found_by = dict((c["id"], c["reviewers"]) for c in meta["comments"])
+
+    def full_text(c):
+        names = [agents.get(n, n) for n in found_by.get(c["id"], [])] if agents else []
+        if not names:  # also comments the user added
+            return with_severity(c)
+        who = ", ".join(names[:-1]) + (" and " if names[1:] else "") + names[-1]
+        return "%s\n\n<sub>Found by %s</sub>" % (with_severity(c), who)
+
     for c in doc["comments"]:
         if not c["post"]:
             continue
@@ -2019,7 +2085,7 @@ def build_review(meta, doc, event):
         if not at:
             outside.append(c)
             continue
-        item = {"path": c["file"], "line": at[1], "side": "RIGHT", "body": c["body"]}
+        item = {"path": c["file"], "line": at[1], "side": "RIGHT", "body": full_text(c)}
         if at[0] < at[1]:
             item.update(start_line=at[0], start_side="RIGHT")
         inline.append(item)
@@ -2030,9 +2096,9 @@ def build_review(meta, doc, event):
             if c["end_line"] > c["line"] > 0:
                 anchor += "-L%d" % c["end_line"]
             body.append("[`%s`](https://github.com/%s/blob/%s/%s%s)\n\n%s" % (
-                location(c), meta["repo"], doc["head"], urllib.parse.quote(c["file"]), anchor, c["body"]))
+                location(c), meta["repo"], doc["head"], urllib.parse.quote(c["file"]), anchor, full_text(c)))
         else:
-            body.append(c["body"])
+            body.append(full_text(c))
     req = {"commit_id": doc["head"], "body": "\n\n".join(body), "comments": inline}
     if PR_EVENTS[event]:
         req["event"] = PR_EVENTS[event]
@@ -2139,6 +2205,7 @@ def cmd_pr_review(a):
     meta = {"repo": pr["repo"], "number": pr["number"], "title": pr["title"], "url": pr["url"], "head": pr["head"],
             "base": pr["base"], "sources": sources, "reviewers": done, "checked": not unchecked,
             "problems": problems, "notes": dict((n, clean(runs[n][1].get("summary") or "")) for n in done),
+            "agents": dict((n, runs[n][1].get("agent") or describe_agent(cfg["_named"][n])) for n in done),
             "summary": clean(summary), "comments": comments,
             "hunks": diff_hunks(repo, pr["base"], pr["head"])}
     text = render_pr_file(meta)
@@ -2150,6 +2217,8 @@ def cmd_pr_review(a):
         if old:
             os.rename(meta_file(path), meta_file(kept))
         print("Your earlier file is kept as %s" % kept)
+    elif old and old.get("posted"):  # the file was deleted; what was posted from it still counts
+        meta["posted"] = old["posted"]
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     write_meta(path, meta)
@@ -2260,10 +2329,15 @@ def cmd_pr_submit(a):
 
 def cmd_pr_post(a):
     pr = find_pr(a.pr)
-    path = pr_file(load_config(current_repo()), pr)
+    cfg = load_config(current_repo())
+    path = pr_file(cfg, pr)
     _, doc, meta = open_pr_file(path)
     event = a.event or doc["event"]
-    req, outside = build_review(meta, doc, event)
+    agents = None
+    if cfg["pr"].get("found_by"):
+        agents = meta.get("agents") or dict((n, describe_agent(cfg["_named"][n]) if n in cfg["_named"] else n)
+                                            for n in meta["reviewers"])
+    req, outside = build_review(meta, doc, event, agents)
     if not req["comments"] and not req["body"] and event != "approve":
         die("nothing to post: no comment is ticked and the summary is empty")
     if event == "request-changes" and not req["body"]:

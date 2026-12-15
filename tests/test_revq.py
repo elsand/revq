@@ -714,7 +714,7 @@ class TestPullRequest(RepoCase):
         with open(os.path.join(self.env["XDG_CONFIG_HOME"], "revq", "config.toml"), "w") as f:
             f.write("wait_timeout = 60\n[pr]\nreviewers = [\"alice\", \"bob\"]\nchecker = \"judge\"\n" + "".join(
                 "[[reviewer]]\nname = \"%s\"\ncmd = %s\nenabled = false\n" % (n, json.dumps(fake))
-                for n in ("alice", "bob", "judge")))
+                for n in ("alice", "bob", "judge")).replace('name = "bob"', 'name = "bob"\nlabel = "Bob 2"'))
         self.git("checkout", "-q", "main")
         self.git("rm", "-q", ".revq.toml")
         self.write("app.py", "".join("line %d\n" % i for i in range(1, 41)))
@@ -949,9 +949,9 @@ class TestPullRequest(RepoCase):
         self.assertEqual(req["commit_id"], head)
         self.assertEqual(req["comments"], [
             {"path": "app.py", "line": 21, "start_line": 20, "side": "RIGHT", "start_side": "RIGHT",
-             "body": "Why is this here?\n\n```html\n<!-- kept -->\n## [x] no\n```"}])
+             "body": "**Major:** Why is this here?\n\n```html\n<!-- kept -->\n## [x] no\n```\n\n<sub>Found by alice and Bob 2</sub>"}])
         self.assertEqual(req["body"], "Thanks!  Two things.\n\n[`app.py:2`](https://github.com/o/r/blob/%s/app.py#L2)"
-                         "\n\nPlease remove the marker on line 22.\n\n[`app.py:30-60`](https://github.com/o/r/blob/%s/"
+                         "\n\n**Major:** Please remove the marker on line 22.\n\n<sub>Found by alice and Bob 2</sub>\n\n[`app.py:30-60`](https://github.com/o/r/blob/%s/"
                          "app.py#L30-L60)\n\nMy own comment." % (head, head))
         # Posting again, after new commits: both are pointed out.
         self.push_pr({"app.py": "new\n"})
@@ -991,6 +991,31 @@ class TestPullRequest(RepoCase):
         self.assertEqual(self.posted(), {"commit_id": "abc", "body": "Checked summary.", "event": "COMMENT"})
         self.assertIn("Already submitted", self.revq("pr", "submit", "5", "--yes").stdout)
         self.assertEqual(len(self.calls("POST")), 2)
+
+    def test_deleted_file_is_rebuilt_from_the_existing_reviews(self):
+        self.push_pr()
+        self.review()
+        original = self.text()
+        self.post("--yes")
+        os.remove(self.file)
+        r = self.review()
+        self.assertIn("reusing the earlier review by alice, bob", r.stdout)
+        self.assertFalse(os.path.exists(self.store("runs", "R2-alice.log")))
+        self.assertEqual(self.text(), original)
+        self.state["review"] = {"state": "PENDING", "body": "Text.", "commit_id": "abc"}
+        self.save()
+        self.assertIn("Published", self.revq("pr", "submit", "5", "--yes").stdout)
+
+    def test_found_by_footer_can_be_turned_off(self):
+        self.push_pr()
+        self.review()
+        path = os.path.join(self.env["XDG_CONFIG_HOME"], "revq", "config.toml")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace("[pr]\n", "[pr]\nfound_by = false\n"))
+        self.post("--yes")
+        self.assertEqual(self.posted()["comments"][0]["body"], "**Major:** Please remove the marker on line 20.")
 
     def test_post_refuses(self):
         self.push_pr(author={"login": "me"})
@@ -1058,6 +1083,31 @@ class TestPullRequestParts(unittest.TestCase):
         self.assertIsNone(at(25))
         self.assertIsNone(at(0))
         self.assertIsNone(at(12, f="b.py"))
+
+    def test_with_severity(self):
+        def w(body, sev="nit"):
+            return revq_mod.with_severity({"severity": sev, "body": body})
+        self.assertEqual(w("Typo."), "**Nit:** Typo.")
+        self.assertEqual(w("Typo.", ""), "Typo.")
+        self.assertEqual(w("**Bold** start"), "**Nit:** **Bold** start")
+        self.assertEqual(w("- one\n- two"), "**Nit:**\n\n- one\n- two")
+        self.assertEqual(w("```\nx\n```"), "**Nit:**\n\n```\nx\n```")
+        for already in ("nit: Typo.", "**Minor:** Typo.", "[Nit]: Typo."):
+            self.assertEqual(w(already), already)
+        self.assertEqual(w("Minor detail here."), "**Nit:** Minor detail here.")
+
+    def test_describe_agent(self):
+        def d(cmd, stderr="", **kw):
+            return revq_mod.describe_agent(dict({"name": "n", "cmd": cmd}, **kw), stderr)
+        self.assertEqual(d("claude -p --model sonnet --effort xhigh --tools 'a b'"), "Claude Code with sonnet (xhigh)")
+        self.assertEqual(d("/opt/bin/claude -p --model=opus"), "Claude Code with opus")
+        self.assertEqual(d("claude -p"), "Claude Code")
+        head = "OpenAI Codex v1\n--------\nmodel: gpt-x\nprovider: openai\nreasoning effort: low\n--------\nmodel: fake\n"
+        self.assertEqual(d("codex exec -m other -", head), "Codex with gpt-x (low)")
+        self.assertEqual(d("codex exec -m other -"), "Codex with other")
+        self.assertEqual(d("my-script --model x"), "n")
+        self.assertEqual(d("it's broken"), "n")
+        self.assertEqual(d("codex exec -", head, label="Me"), "Me")
 
     def test_diff_hunks(self):
         d = tempfile.mkdtemp()
