@@ -2179,6 +2179,85 @@ def confirm(question):
         return False
 
 
+def last_draft(path):
+    """The newest draft posted from this pull request's findings file, also if a later review has
+    replaced that file: (metadata path, its position in "posted", the record), or None."""
+    folder, name = os.path.split(path)
+    stem, best = name[:-len(".md")], None
+    for n in os.listdir(folder) if os.path.isdir(folder) else []:
+        if n == stem + ".json" or (n.startswith(stem + ".") and n.endswith(".json")):
+            md = os.path.join(folder, n[:-len(".json")] + ".md")
+            for i, rec in enumerate((read_meta(md) or {}).get("posted", [])):
+                if rec["event"] == "draft" and (not best or rec["ts"] > best[2]["ts"]):
+                    best = (md, i, rec)
+    return best
+
+
+def cmd_pr_submit(a):
+    """Publish a draft. Needed because GitHub's dialog replaces the draft's text with its own, empty, box."""
+    pr = find_pr(a.pr)
+    found = last_draft(pr_file(load_config(current_repo()), pr))
+    if not found:
+        die("revq has not created a draft review on this pull request; use `%s pr post`" % revq_command())
+    md, index, rec = found
+    token, login = None, getattr(a, "as") or rec["by"]
+    if getattr(a, "as") or gh(["api", "user", "--jq", ".login"]).strip() != login:
+        token = gh(["auth", "token", "--user", login]).strip()  # only its author can see a draft
+    api = "repos/%s/pulls/%d/reviews/%s" % (pr["repo"], pr["number"], rec["id"])
+    try:
+        review = json.loads(gh(["api", api], token=token))
+    except RuntimeError as e:
+        if "404" not in str(e):
+            raise
+        die("the draft is gone from GitHub (discarded, perhaps); `%s pr post` creates a new one" % revq_command(), 1)
+    body = review.get("body") or ""
+
+    if review["state"] != "PENDING":
+        if body or not rec.get("body") or rec.get("text_posted"):
+            print("Already submitted: %s" % rec["url"])
+            return 0
+        print("This review was submitted on GitHub, which dropped its text:\n\n%s\n" % rec["body"])
+        # GitHub can't add text to a review that was published without any.
+        if not a.yes and not confirm("Post it as a separate review comment as %s?" % login):
+            print("Nothing was posted.")
+            return 1
+        req = {"commit_id": review["commit_id"], "body": rec["body"], "event": "COMMENT"}
+        res = json.loads(gh(["api", "-X", "POST", api.rsplit("/", 1)[0], "--input", "-"], stdin=json.dumps(req),
+                            token=token))
+        meta = read_meta(md)
+        meta["posted"][index]["text_posted"] = True
+        write_meta(md, meta)
+        print("Posted: %s" % res.get("html_url"))
+        return 0
+
+    if login.lower() == pr["author"].lower() and a.event != "comment":
+        die("%s opened this pull request, and GitHub doesn't let authors %s their own"
+            % (login, "approve" if a.event == "approve" else "request changes on"))
+    if a.event == "request-changes" and not body:
+        die("GitHub needs a summary to request changes")
+    n = len(gh(["api", "--paginate", api + "/comments?per_page=100", "--jq", ".[].id"], token=token).split())
+    print("%s#%d  %s\n\n--- Review text\n%s\n" % (pr["repo"], pr["number"], clean(pr["title"]), body or "(none)"))
+    if review.get("commit_id") and review["commit_id"] != pr["head"]:
+        print("WARNING: the pull request has new commits (now %s); this review is of %s.\n"
+              % (short(pr["head"]), short(review["commit_id"])))
+    if pr["state"] != "OPEN":
+        print("WARNING: the pull request is %s.\n" % pr["state"].lower())
+    what = {"comment": "Publish this draft as a comment review", "approve": "Publish this draft as an APPROVAL",
+            "request-changes": "Publish this draft and request changes"}[a.event]
+    if not a.yes and not confirm("%s as %s, with the %d inline comment(s) it has on GitHub?" % (what, login, n)):
+        print("Nothing was published.")
+        return 1
+    req = {"event": PR_EVENTS[a.event]}
+    if body:
+        req["body"] = body
+    gh(["api", "-X", "POST", api + "/events", "--input", "-"], stdin=json.dumps(req), token=token)
+    meta = read_meta(md)
+    meta["posted"][index]["submitted"] = a.event
+    write_meta(md, meta)
+    print("Published: %s" % rec["url"])
+    return 0
+
+
 def cmd_pr_post(a):
     pr = find_pr(a.pr)
     path = pr_file(load_config(current_repo()), pr)
@@ -2233,10 +2312,14 @@ def cmd_pr_post(a):
         return 1
     res = json.loads(gh(["api", "-X", "POST", reviews, "--input", "-"], stdin=json.dumps(req), token=token))
     url = res.get("html_url") or pr["url"]
-    meta.setdefault("posted", []).append({"id": res.get("id"), "url": url, "event": event, "by": login, "ts": now()})
+    meta.setdefault("posted", []).append({"id": res.get("id"), "url": url, "event": event, "by": login, "ts": now(),
+                                          "body": req["body"]})
     write_meta(path, meta)
     if event == "draft":
-        print("Draft review created: %s/files\nOnly you can see it until you press \"Submit review\" there." % pr["url"])
+        print("Draft review created; only %s can see it: %s/files\nPublish it with: %s pr submit %s" % (
+            login, pr["url"], revq_command(), shlex.quote("%s#%d" % (pr["repo"], pr["number"]))))
+        if req["body"]:
+            print("(GitHub's own \"Submit review\" button publishes the comments but drops the review text.)")
     else:
         print("Posted: %s" % url)
     return 0
@@ -2886,7 +2969,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_submit)
 
     s = sub.add_parser("pr", help="review a GitHub pull request, edit the findings, post them")
-    prs = s.add_subparsers(dest="pr_cmd", metavar="review|show|post")
+    prs = s.add_subparsers(dest="pr_cmd", metavar="review|show|post|submit")
     s.set_defaults(fn=lambda a, p=s: p.print_help())
     pr_arg = dict(metavar="PR", help="a number (inside a clone), owner/repo#123, or a github.com URL")
     s = prs.add_parser("review", help="run one review round and write the findings to a file; posts nothing")
@@ -2906,6 +2989,12 @@ def main(argv=None):
     s.add_argument("--dry-run", action="store_true", help="only show what would be posted")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.set_defaults(fn=cmd_pr_post)
+    s = prs.add_parser("submit", help="publish the draft that `post` created, with its review text")
+    s.add_argument("pr", **pr_arg)
+    s.add_argument("--event", choices=[e for e in PR_EVENTS if e != "draft"], default="comment")
+    s.add_argument("--as", metavar="USER", help="default: the gh account that created the draft")
+    s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    s.set_defaults(fn=cmd_pr_submit)
 
     s = sub.add_parser("export", help="markdown summary of the branch's review")
     s.add_argument("--branch")

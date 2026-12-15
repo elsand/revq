@@ -962,6 +962,36 @@ class TestPullRequest(RepoCase):
         self.assertEqual(self.calls("POST")[-1]["token"], "token-of-bot")
         self.assertIsNone(self.calls("POST")[0]["token"])
 
+    def test_submit_publishes_the_draft_with_its_text(self):
+        head = self.push_pr()
+        self.review()
+        self.assertIn("has not created a draft", self.revq("pr", "submit", "5", "--yes").stderr)
+        self.assertIn("pr submit", self.post("--yes", "--as", "bot").stdout)
+        self.review("--fresh")  # moves the posted file away; its draft is still found
+        self.assertIn("gone from GitHub", self.revq("pr", "submit", "5", "--yes").stderr)
+        self.state["review"] = {"state": "PENDING", "body": "Text.", "commit_id": head}
+        self.save()
+        n = len(self.calls("POST"))
+        self.assertIn("not a terminal", self.revq("pr", "submit", "5").stderr)
+        self.assertEqual(len(self.calls("POST")), n)
+        r = self.revq("pr", "submit", "5", "--yes", "--event", "approve")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("WARNING", r.stdout)
+        call = self.calls("POST")[-1]
+        self.assertTrue(call["args"][3].endswith("/reviews/7/events"))
+        self.assertEqual((call["input"], call["token"]), ({"event": "APPROVE", "body": "Text."}, "token-of-bot"))
+
+    def test_submit_posts_text_that_github_dropped(self):
+        self.push_pr()
+        self.review()
+        self.post("--yes")
+        self.state["review"] = {"state": "COMMENTED", "body": "", "commit_id": "abc"}
+        self.save()
+        self.assertIn("Posted:", self.revq("pr", "submit", "5", "--yes").stdout)
+        self.assertEqual(self.posted(), {"commit_id": "abc", "body": "Checked summary.", "event": "COMMENT"})
+        self.assertIn("Already submitted", self.revq("pr", "submit", "5", "--yes").stdout)
+        self.assertEqual(len(self.calls("POST")), 2)
+
     def test_post_refuses(self):
         self.push_pr(author={"login": "me"})
         self.assertIn("no findings file", self.post("--yes", code=2).stderr)

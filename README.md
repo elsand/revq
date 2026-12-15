@@ -58,6 +58,7 @@ For pull requests by others. Needs the [GitHub CLI](https://cli.github.com), sig
 ```bash
 revq pr review 123        # run the reviewers, check their findings, write them to a file
 revq pr post 123          # preview, confirm, and create a draft review with inline comments
+revq pr submit 123        # publish the draft
 ```
 
 The PR can be a number (inside a clone), `owner/repo#123` or a URL. Outside a clone of that repository, revq makes its own in `~/.cache/revq/repos/`. Your branches and working tree are never touched.
@@ -88,7 +89,9 @@ The text that gets posted as the inline comment.
 
 Only confirmed findings that nobody has raised before start ticked. Change any text, tick or untick comments, change the path or lines in a heading, or add sections of your own. HTML comments and the severity aren't posted. `revq pr show 123` lists the result. A new review never overwrites a file you edited or posted; it keeps the old one under a name with the time in it.
 
-**3. Post.** By default this creates a *draft* (pending) review that only you can see. Press "Submit review" on GitHub to publish it. `--event comment|request-changes|approve` publishes directly, `--as USER` posts from another signed-in `gh` account, and `--dry-run` only shows the preview.
+**3. Post.** By default this creates a *draft* (pending) review that only you can see. Look it over on GitHub, where you can still edit, add and delete comments, then publish it with `revq pr submit 123` (`--event approve|request-changes` for other kinds). Don't use GitHub's own "Submit review" button: it publishes the comments but drops the review text, that is, the summary and any comments on code outside the diff. If you did, `revq pr submit` offers to post the dropped text as a separate comment, since GitHub can't add it to the published review.
+
+Options for `post`: `--event comment|request-changes|approve` publishes directly instead of creating a draft, `--as USER` posts from another signed-in `gh` account, and `--dry-run` only shows the preview.
 
 - GitHub accepts inline comments only on lines shown in the diff. Comments on other code go in the review text, with a link.
 - GitHub allows one draft review per person per PR. If you already have one, revq stops and leaves it alone.
@@ -194,7 +197,7 @@ revq comment F3 "text" | reopen F3
 revq review --reviewer NAME            print a review task (interactive reviewers)
 revq submit --reviewer NAME            record a result (stdin: JSON, or text with a json block)
 revq export | log
-revq pr review|show|post PR            review a GitHub pull request, then post the edited findings
+revq pr review|show|post|submit PR     review a GitHub pull request, then post the edited findings
 revq init                              teams only: committed config and adapters in the repository
 ```
 
@@ -227,7 +230,6 @@ This is a prototype. Tested:
 
 Not yet verified:
 
-- Whether GitHub's "Submit review" dialog keeps the summary of a draft that revq created.
 - An agy stop hook (agy has hooks; it currently follows the GEMINI.md instruction).
 - Whether `~/.codex/skills` is picked up.
 - A Codex stop hook (Codex has hooks; revq relies on the AGENTS.md instruction for now).

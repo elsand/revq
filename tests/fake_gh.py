@@ -23,6 +23,14 @@ elif args[:2] == ["api", "user"]:
 elif args[:2] == ["api", "graphql"]:
     for t in state.get("threads", []):
         print(json.dumps(t))
+elif args[0] == "api" and any(x.endswith("/events") for x in args):
+    print("{}")
+elif args[0] == "api" and args[1].endswith("/reviews/7"):
+    if not state.get("review"):
+        sys.exit("gh: Not Found (HTTP 404)")
+    print(json.dumps(state["review"]))
+elif args[0] == "api" and "/reviews/7/comments" in " ".join(args):
+    print("11\n12")
 elif args[0] == "api" and "POST" in args:
     print(json.dumps({"id": 7, "html_url": state["pr"]["url"] + "#pullrequestreview-7"}))
 elif args[0] == "api" and "/reviews?" in " ".join(args):
