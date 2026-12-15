@@ -75,7 +75,7 @@ def git_ok(args, cwd=None):
 
 
 def short(sha):
-    return (sha or "")[:8]
+    return sha[:8]
 
 
 def pid_alive(pid):
@@ -87,7 +87,7 @@ def pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return False
 
 
 def self_path():
