@@ -87,7 +87,7 @@ The text that gets posted as the inline comment.
 ...
 ```
 
-Only confirmed findings that nobody has raised before start ticked. Change any text, tick or untick comments, change the severity, path or lines in a heading, or add sections of your own. Each posted comment opens with its severity, such as "**Major:**"; remove the word from the heading to leave that out. It ends with a small footer naming the harnesses and models that found it, such as "Found by Codex with gpt-6.3-astra (medium) and Claude Code with sonnet (xhigh)". Comments you add yourself have none, and `found_by = false` under `[pr]` turns it off. HTML comments aren't posted. `revq pr show 123` lists the result. A new review never overwrites a file you edited or posted; it keeps the old one under a name with the time in it.
+Only confirmed findings that nobody has raised before start ticked. Change any text, tick or untick comments, change the severity, path or lines in a heading, or add sections of your own. Each posted comment opens with its severity, such as "**Major:**"; remove the word from the heading to leave that out. It ends with a small footer naming the harnesses and models that found it, such as "Found by gpt-6.3-astra, medium effort (Codex 0.177.4) · claude-sonnet-5-5, xhigh effort (Claude Code 2.1.311)". Comments you add yourself have none, and `found_by = false` under `[pr]` turns it off. HTML comments aren't posted. `revq pr show 123` lists the result. A new review never overwrites a file you edited or posted; it keeps the old one under a name with the time in it.
 
 **3. Post.** By default this creates a *draft* (pending) review that only you can see. Look it over on GitHub, where you can still edit, add and delete comments, then publish it with `revq pr submit 123` (`--event approve|request-changes` for other kinds). Don't use GitHub's own "Submit review" button: it publishes the comments but drops the review text, that is, the summary and any comments on code outside the diff. If you did, `revq pr submit` offers to post the dropped text as a separate comment, since GitHub can't add it to the published review.
 
@@ -160,7 +160,7 @@ The entry that `revq setup` writes for agy:
 ```toml
 [[reviewer]]
 name = "agy"
-cmd = "agy --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p 'Read this file and carry out the code review task it describes, ending with the json block it asks for: '{prompt_file}"
+cmd = "agy --log-file {log} --settings '{\"permissions\":{\"allow\":[\"read_file(*)\"],\"deny\":[\"write_file(*)\",\"command(*)\"]}}' -p 'Read this file and carry out the code review task it describes, ending with the json block it asks for: '{prompt_file}"
 prompt_extra = "Shell commands are disabled for you: use the diff files named below and read files directly."
 diff_file = true
 ```
@@ -171,8 +171,19 @@ A layer that defines `[[reviewer]]` entries replaces the reviewer list from earl
 - `{prompt_file}`: the saved prompt, for CLIs that can't read stdin.
 - `{out}`: a file to read the answer from; without it, stdout is used.
 - `{worktree}`: the reviewer's worktree.
+- `{log}`: a file for the CLI's own log, kept in `.git/revq/runs/`.
 
-Per-reviewer keys: `prompt_extra`, `diff_file`, `timeout`, `enabled`, `unset_env` (more variables to remove), `label` (how the reviewer is named in posted PR comments; by default its harness and model, as far as revq can tell).
+Per-reviewer keys: `prompt_extra`, `diff_file`, `timeout`, `enabled`, `unset_env` (more variables to remove), `label` (how the reviewer is named in posted PR comments, instead of its model and harness).
+
+### Which model did a review
+
+revq stores the exact model, effort and harness version with every review, taken from what the harness itself recorded about that run, not from the command. So `--model sonnet` shows up as the model it stood for at the time, and settings from the harness's own config are included:
+
+- **Codex**: the header it prints at the start of a run.
+- **Claude Code**: the run's transcript in `~/.claude/projects/`, which has the model and effort of every answer.
+- **agy**: its log, which needs `--log-file {log}` in the command. (Its output doesn't name the model, and parallel runs can overwrite each other's default log.)
+
+If that fails, revq says so, and describes the model "as requested" in the command. `revq status` and `revq pr show` include this information; `revq log` has it under `agent`.
 
 ### What reviewers get
 
@@ -216,7 +227,7 @@ revq init                              teams only: committed config and adapters
 
 This is a prototype. Tested:
 
-- 73 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
+- 76 tests (`python3 -m unittest -v tests/test_revq.py`), using a fake reviewer and test folders whose paths contain spaces and apostrophes. They cover:
   - the fix/reopen loop, deduplication, the round limit, wontfix, and failing reviewers;
   - setup and uninstall against a temporary home folder;
   - worktrees: shared queue, detached worktrees, auto-enable patterns, and nested worktrees not counting as uncommitted changes;

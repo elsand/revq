@@ -12,6 +12,7 @@ Run `revq guide` for the agent-facing protocol, `revq --help` for commands.
 import argparse
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -469,8 +470,8 @@ class State(object):
         if r:
             r["runs"].setdefault(ev["reviewer"], {}).update(
                 state="done" if ev.get("ok") else "failed", error=ev.get("error"),
-                added=ev.get("added", []), summary=ev.get("summary", ""), agent=ev.get("agent", ""),
-                finished=ev["ts"])
+                added=ev.get("added", []), summary=ev.get("summary", ""), finished=ev["ts"],
+                agent=ev["agent"] if isinstance(ev.get("agent"), dict) else None)
 
     def _on_finding_created(self, ev):
         f = dict(ev)
@@ -925,49 +926,121 @@ NO_HOOKS = ["-c", "core.hooksPath=/dev/null"]
 HARNESSES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity", "gemini": "Gemini CLI"}
 
 
-def describe_agent(rcfg, stderr=""):
-    """The harness and, where it can be told, the model and effort behind a reviewer, for readers of its
-    findings: "Codex with gpt-6 (medium)". The entry's `label` wins."""
+def newest(paths, since):
+    """The most recently written of these files, if it was written after the given time."""
+    best = None
+    for p in paths:
+        try:
+            t = os.path.getmtime(p)
+        except OSError:
+            continue
+        if t >= since - 1 and (not best or t > best[0]):
+            best = (t, p)
+    return best and best[1]
+
+
+def used_by_codex(argv, wt, since, stderr):
+    """Codex prints a header with what it uses, before anything from the task."""
+    info = {}
+    for line in stderr.splitlines()[:60]:
+        m = re.match(r"^(?:OpenAI Codex v(?P<version>\S+)|model: (?P<model>.+)|reasoning effort: (?P<effort>.+))$", line)
+        if m:
+            info.setdefault(m.lastgroup, m.group(m.lastgroup).strip())
+    return info
+
+
+def used_by_claude(argv, wt, since, stderr):
+    """Claude Code's transcript has the exact model and effort of every answer."""
+    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    folder = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(wt))
+    path = newest(glob.glob(os.path.join(glob.escape(os.path.join(root, "projects")), folder[:200] + "*", "*.jsonl")), since)
+    counts = {}
+    if path:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                    model = d["message"]["model"] if d.get("type") == "assistant" else None
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if model and model != "<synthetic>":  # synthetic: error messages
+                    key = (model, d.get("effort") or "", d.get("version") or "")
+                    counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return {}
+    ranked = sorted(counts, key=counts.get, reverse=True)
+    return {"model": " + ".join(dict.fromkeys(k[0] for k in ranked)), "effort": ranked[0][1], "version": ranked[0][2]}
+
+
+def used_by_agy(argv, wt, since, stderr):
+    """Antigravity's output doesn't name the model, but its log does: label="Gemini 4 Neon (Medium)". Needs
+    `--log-file {log}`: the default log's name is the time in seconds, so parallel runs overwrite it."""
+    path = cli_flag(argv, "--log-file")
+    if not path:
+        return {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    labels = re.findall(r'selected model override to backend: label="([^"]+)"', text)
+    version = re.search(r"Language server version: (\S+)", text)
+    if not labels:
+        return {}
+    m = re.match(r"^(.*?)(?: \(([^()]+)\))?$", labels[-1])
+    return {"model": m.group(1), "effort": (m.group(2) or "").lower(), "version": version.group(1) if version else ""}
+
+
+USED_BY = {"codex": used_by_codex, "claude": used_by_claude, "agy": used_by_agy}
+
+
+def cli_flag(argv, *names):
+    for i, a in enumerate(argv):
+        if a in names and i + 1 < len(argv):
+            return argv[i + 1]
+        for n in names:
+            if n.startswith("--") and a.startswith(n + "="):
+                return a[len(n) + 1:]
+    return ""
+
+
+def agent_info(rcfg, wt, since, stderr):
+    """What did the work in a run: {"harness", "version", "model", "effort", "verified"}. verified: the
+    harness's own records of this run say so. Otherwise model and effort are only what was asked for."""
+    info = {"name": rcfg["name"], "harness": "", "version": "", "model": "", "effort": "", "verified": False}
     if rcfg.get("label"):
-        return str(rcfg["label"])
+        info["label"] = str(rcfg["label"])
     try:
         argv = shlex.split(rcfg["cmd"])
     except ValueError:
         argv = []
-    harness = os.path.basename(argv[0]) if argv else ""
-    if harness not in HARNESSES:
-        return rcfg["name"]
+    while argv and re.match(r"^\w+=", argv[0]):
+        argv.pop(0)
+    program = os.path.basename(argv[0]) if argv else ""
+    if program not in HARNESSES:
+        return info
+    info.update(harness=HARNESSES[program], model=cli_flag(argv, "--model", "-m"), effort=cli_flag(argv, "--effort"))
+    try:
+        used = USED_BY[program](argv, wt, since, stderr) if program in USED_BY else {}
+    except OSError:
+        used = {}
+    if used.get("model"):
+        info.update(dict((k, one_line(v, 80)) for k, v in used.items()), verified=True)
+    return info
 
-    def flag(*names):
-        for i, a in enumerate(argv):
-            if a in names and i + 1 < len(argv):
-                return argv[i + 1]
-            for n in names:
-                if n.startswith("--") and a.startswith(n + "="):
-                    return a[len(n) + 1:]
-        return ""
 
-    model, effort = flag("--model", "-m"), flag("--effort")
-    if harness == "codex":  # it prints what it uses, also when that comes from its own config
-        for line in stderr.splitlines()[:60]:
-            key, _, value = line.partition(": ")
-            if key == "model":
-                model = value.strip()
-            elif key == "reasoning effort":
-                effort = value.strip()
-                break
-    elif harness == "agy" and not model:
-        try:
-            with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), encoding="utf-8") as f:
-                model = str(json.load(f).get("model") or "")
-        except (OSError, ValueError, AttributeError):
-            pass
-    return HARNESSES[harness] + (" with %s" % one_line(model, 80) if model else "") + (
-        " (%s)" % effort if effort else "")
+def describe_agent(info):
+    """For readers: "gpt-6.3-astra, medium effort (Codex 0.177.4)"."""
+    if info.get("label"):
+        return info["label"]
+    if not info.get("harness"):
+        return info["name"]
+    harness = (info["harness"] + " " + info["version"]).strip()
+    if not info["model"]:
+        return "%s (model not known)" % harness
+    return "%s%s%s (%s)" % (info["model"], "" if info["verified"] else " as requested",
+                            ", %s effort" % info["effort"] if info["effort"] else "", harness)
 
 
 def run_agent(repo, cfg, rcfg, tag, sha, env, make_prompt, pr=None, log=print):
-    """Run one headless agent in a temporary worktree at sha and return its answer and describe_agent().
+    """Run one headless agent in a temporary worktree at sha and return its answer and agent_info().
     make_prompt(where, diff_prefix) builds its task."""
     name = rcfg["name"]
     wt = os.path.join(repo.store, "wt", tag)
@@ -996,9 +1069,11 @@ def run_agent(repo, cfg, rcfg, tag, sha, env, make_prompt, pr=None, log=print):
         prompt_file = os.path.join(repo.store, "runs", tag + ".prompt.md")
         with open(prompt_file, "w") as f:
             f.write(prompt)
-        cmd = substitute(rcfg["cmd"], {"out": out_path, "worktree": wt, "prompt_file": prompt_file})
+        cmd = substitute(rcfg["cmd"], {"out": out_path, "worktree": wt, "prompt_file": prompt_file,
+                                       "log": os.path.join(repo.store, "runs", tag + ".agent.log")})
         timeout = int(rcfg.get("timeout", cfg.get("reviewer_timeout", 1200)))
         log("[revq] %s: running in %s: %s" % (name, wt, cmd))
+        started = now()
         p = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=wt, env=env, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
                              errors="replace", start_new_session=True)
@@ -1019,7 +1094,7 @@ def run_agent(repo, cfg, rcfg, tag, sha, env, make_prompt, pr=None, log=print):
         if p.returncode != 0 and not text.strip():
             tail = " | ".join(l.strip() for l in stderr.strip().splitlines()[-3:])
             raise RuntimeError("reviewer exited %d with no output%s" % (p.returncode, (": " + tail[:400]) if tail else ""))
-        return text, describe_agent(rcfg, stderr)
+        return text, agent_info(dict(rcfg, cmd=cmd), wt, started, stderr)
     finally:
         repo.git(["worktree", "remove", "--force", wt], check=False)
         try:
@@ -1215,6 +1290,8 @@ def print_review(r):
         detail = ""
         if s == "done":
             detail = "%d new finding(s)" % len(run.get("added", []))
+            if (run.get("agent") or {}).get("harness"):
+                detail += "  " + describe_agent(run["agent"])
         elif s == "failed":
             detail = run.get("error", "")
         print("  %-12s %-8s %s" % (name, s, detail))
@@ -1839,12 +1916,12 @@ def merge_checked(findings, payload):
 
 
 def run_checker(repo, cfg, pr, rid, findings):
-    """Returns (summary, comments, problem). problem is why the findings are unchecked, or None."""
+    """Returns (summary, comments, problem, agent). problem is why the findings are unchecked, or None."""
     name = cfg["pr"].get("checker")
     rcfg = cfg["_named"].get(name)
     if not rcfg:
         why = ("no reviewer named %r for pr.checker" % name) if name else "no pr.checker in the config"
-        return "", [finding_comment(f) for f in findings], why
+        return "", [finding_comment(f) for f in findings], why, None
     try:
         threads = review_threads(pr)
     except (RuntimeError, ValueError, KeyError, TypeError) as e:
@@ -1856,17 +1933,17 @@ def run_checker(repo, cfg, pr, rid, findings):
     print("Checking %d finding(s) with %s..." % (len(findings), name), flush=True)
     try:
         with open(log_path, "w", encoding="utf-8", errors="backslashreplace") as lf:
-            text, _ = run_agent(repo, cfg, rcfg, tag, pr["head"],
+            text, agent = run_agent(repo, cfg, rcfg, tag, pr["head"],
                              reviewer_env(rcfg, REVQ_REVIEWER=name, REVQ_REVIEW_ID=rid, REVQ_SHA=pr["head"]),
                              lambda where, diff_prefix: check_prompt(repo, pr, findings, threads, where, diff_prefix),
                              pr=pr, log=lambda t: print(t, file=lf, flush=True))
         payload = extract_payload(text, ("comments",))
         comments = merge_checked(findings, payload)
         print("  %-10s done    %s" % (name, duration(now() - t0)))
-        return str(payload.get("summary") or "").strip(), comments, None
+        return str(payload.get("summary") or "").strip(), comments, None, agent
     except (RuntimeError, ValueError, OSError) as e:
         print("  %-10s failed  %s" % (name, e))
-        return "", [finding_comment(f) for f in findings], "the check failed: %s (log: %s)" % (e, log_path)
+        return "", [finding_comment(f) for f in findings], "the check failed: %s (log: %s)" % (e, log_path), None
 
 
 # ---- the findings file
@@ -1902,7 +1979,8 @@ def render_pr_file(meta):
     for problem in meta["problems"]:
         out.append("<!-- NOTE: %s -->" % comment_text(problem))
     out += ["", "event: draft", "", "## Summary"]
-    out += ["<!-- %s: %s -->" % (n, comment_text(text)) for n, text in sorted(meta["notes"].items()) if text]
+    out += ["<!-- %s, %s: %s -->" % (n, comment_text(describe_agent(meta["agents"][n])), comment_text(text))
+            for n, text in sorted(meta["notes"].items())]
     out += ["", safe_text(meta["summary"])]
     for c in meta["comments"]:
         out += ["", "## [%s] %s %s %s" % ("x" if c["check"] == "confirmed" and not c["already_raised"] else " ",
@@ -2075,8 +2153,7 @@ def build_review(meta, doc, event, agents=None):
         names = [agents.get(n, n) for n in found_by.get(c["id"], [])] if agents else []
         if not names:  # also comments the user added
             return with_severity(c)
-        who = ", ".join(names[:-1]) + (" and " if names[1:] else "") + names[-1]
-        return "%s\n\n<sub>Found by %s</sub>" % (with_severity(c), who)
+        return "%s\n\n<sub>Found by %s</sub>" % (with_severity(c), " \u00b7 ".join(names))
 
     for c in doc["comments"]:
         if not c["post"]:
@@ -2126,12 +2203,15 @@ def open_pr_file(path):
 def print_pr_file(path):
     _, doc, meta = open_pr_file(path)
     print("\n%s#%d  %s" % (meta["repo"], meta["number"], clean(meta["title"])))
-    print("Commit %s, reviewed by %s" % (short(meta["head"]), ", ".join(meta["reviewers"])))
+    print("Commit %s" % short(meta["head"]))
+    for name in sorted(meta["reviewers"]):
+        info = meta.get("agents", {}).get(name)
+        print("  %s%s: %s" % (name, ", " + describe_agent(info) if isinstance(info, dict) else "",
+                              one_line(meta.get("notes", {}).get(name) or "(no summary)", 600)))
+    if meta.get("checked_by"):
+        print("  Findings checked by %s" % describe_agent(meta["checked_by"]))
     for problem in meta["problems"]:
         print("NOTE: " + problem)
-    for name, text in sorted(meta.get("notes", {}).items()):
-        if text:
-            print("  %s: %s" % (name, one_line(text, 600)))
     known = dict((c["id"], c) for c in meta["comments"])
     for c in doc["comments"]:
         k = known.get(c["id"])
@@ -2177,6 +2257,10 @@ def cmd_pr_review(a):
     if not done:
         die("every reviewer failed; logs are in %s" % os.path.join(repo.store, "runs"), 1)
 
+    agents = dict((n, runs[n][1].get("agent") or {"name": n}) for n in done)  # no record in older reviews
+    for n, info in agents.items():
+        if info.get("harness") and not info["verified"] and not info.get("label"):
+            print("  Could not tell which model %s used; its comments will say: %s" % (n, describe_agent(info)))
     sources = dict((n, runs[n][0]) for n in done)
     old = read_meta(path)
     if (old and os.path.exists(path) and old["head"] == pr["head"] and old["base"] == pr["base"]
@@ -2189,12 +2273,12 @@ def cmd_pr_review(a):
     findings = [st.findings[fid] for n in done for fid in runs[n][1]["added"]]
     problems = ["%s failed, so its review is missing: %s. Run the same command again to retry it."
                 % (n, runs[n][1].get("error")) for n in names if n not in done]
-    summary, comments, unchecked = "", [finding_comment(f) for f in findings], None
+    summary, comments, unchecked, checked_by = "", [finding_comment(f) for f in findings], None, None
     if a.no_check:
         unchecked = "--no-check was used"
     elif findings:
         rid = max(sources.values(), key=lambda r: int(r[1:]))
-        summary, comments, unchecked = run_checker(repo, cfg, pr, rid, findings)
+        summary, comments, unchecked, checked_by = run_checker(repo, cfg, pr, rid, findings)
     if unchecked and findings:
         problems.append("The findings are not merged or checked against the code: %s" % unchecked)
     comments.sort(key=lambda c: (c["check"] == "rejected", c["already_raised"], CHECKS.index(c["check"]),
@@ -2205,7 +2289,7 @@ def cmd_pr_review(a):
     meta = {"repo": pr["repo"], "number": pr["number"], "title": pr["title"], "url": pr["url"], "head": pr["head"],
             "base": pr["base"], "sources": sources, "reviewers": done, "checked": not unchecked,
             "problems": problems, "notes": dict((n, clean(runs[n][1].get("summary") or "")) for n in done),
-            "agents": dict((n, runs[n][1].get("agent") or describe_agent(cfg["_named"][n])) for n in done),
+            "agents": agents, "checked_by": checked_by,
             "summary": clean(summary), "comments": comments,
             "hunks": diff_hunks(repo, pr["base"], pr["head"])}
     text = render_pr_file(meta)
@@ -2335,8 +2419,7 @@ def cmd_pr_post(a):
     event = a.event or doc["event"]
     agents = None
     if cfg["pr"].get("found_by"):
-        agents = meta.get("agents") or dict((n, describe_agent(cfg["_named"][n]) if n in cfg["_named"] else n)
-                                            for n in meta["reviewers"])
+        agents = dict((n, describe_agent(i)) for n, i in meta.get("agents", {}).items() if isinstance(i, dict))
     req, outside = build_review(meta, doc, event, agents)
     if not req["comments"] and not req["body"] and event != "approve":
         die("nothing to post: no comment is ticked and the summary is empty")
@@ -2440,7 +2523,7 @@ Examples:
 """
 
 
-AGY_CMD = ('agy --settings \'{"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)"]}}\' '
+AGY_CMD = ('agy --log-file {log} --settings \'{"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)"]}}\' '
            '-p \'Read this file and carry out the code review task it describes, ending with the json block it '
            'asks for: \'{prompt_file}')
 AGY_NOTE = "Shell commands are disabled for you: use the diff files named below and read files directly."

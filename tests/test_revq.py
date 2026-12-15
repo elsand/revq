@@ -795,7 +795,7 @@ class TestPullRequest(RepoCase):
         # Both reviewers reported both lines; the checker merged each pair.
         self.assertIn("## [x] C1 major app.py:20\n<!-- alice, bob | confirmed: looked at app.py:20 -->", t)
         self.assertIn("## [ ] C2 major app.py:22\n<!-- alice, bob | rejected: looked at app.py:22 -->", t)
-        self.assertIn("## Summary\n<!-- alice: fake review -->\n<!-- bob: fake review -->\n\nChecked summary.", t)
+        self.assertIn("## Summary\n<!-- alice, alice: fake review -->\n<!-- bob, Bob 2: fake review -->\n\nChecked summary.", t)
         self.assertIn(head, t)
         self.assertIn(self.file, r.stdout)
         self.assertEqual(self.calls("POST"), [])
@@ -838,7 +838,7 @@ class TestPullRequest(RepoCase):
         self.push_pr({"app.py": "fine\n"})
         r = self.review()
         self.assertIn("No findings", r.stdout)
-        self.assertIn("alice: fake review", r.stdout)
+        self.assertIn("alice, alice: fake review", r.stdout)
         self.assertNotIn("NOTE", r.stdout)
         self.assertFalse(os.path.exists(self.store("runs", "R1-_check.log")))
         self.assertIn("nothing to post", self.post("--yes", code=2).stderr)
@@ -949,9 +949,9 @@ class TestPullRequest(RepoCase):
         self.assertEqual(req["commit_id"], head)
         self.assertEqual(req["comments"], [
             {"path": "app.py", "line": 21, "start_line": 20, "side": "RIGHT", "start_side": "RIGHT",
-             "body": "**Major:** Why is this here?\n\n```html\n<!-- kept -->\n## [x] no\n```\n\n<sub>Found by alice and Bob 2</sub>"}])
+             "body": "**Major:** Why is this here?\n\n```html\n<!-- kept -->\n## [x] no\n```\n\n<sub>Found by alice \u00b7 Bob 2</sub>"}])
         self.assertEqual(req["body"], "Thanks!  Two things.\n\n[`app.py:2`](https://github.com/o/r/blob/%s/app.py#L2)"
-                         "\n\n**Major:** Please remove the marker on line 22.\n\n<sub>Found by alice and Bob 2</sub>\n\n[`app.py:30-60`](https://github.com/o/r/blob/%s/"
+                         "\n\n**Major:** Please remove the marker on line 22.\n\n<sub>Found by alice \u00b7 Bob 2</sub>\n\n[`app.py:30-60`](https://github.com/o/r/blob/%s/"
                          "app.py#L30-L60)\n\nMy own comment." % (head, head))
         # Posting again, after new commits: both are pointed out.
         self.push_pr({"app.py": "new\n"})
@@ -991,6 +991,26 @@ class TestPullRequest(RepoCase):
         self.assertEqual(self.posted(), {"commit_id": "abc", "body": "Checked summary.", "event": "COMMENT"})
         self.assertIn("Already submitted", self.revq("pr", "submit", "5", "--yes").stdout)
         self.assertEqual(len(self.calls("POST")), 2)
+
+    def test_model_is_recorded_with_the_review(self):
+        with open(os.path.join(self.gh, "codex"), "w") as f:
+            f.write("#!/bin/sh\nprintf 'OpenAI Codex v9\\nmodel: gpt-x\\nreasoning effort: low\\n' >&2\nexec %s %s\n" % (
+                shlex.quote(sys.executable), shlex.quote(FAKE)))
+        os.chmod(os.path.join(self.gh, "codex"), 0o755)
+        path = os.path.join(self.env["XDG_CONFIG_HOME"], "revq", "config.toml")
+        with open(path) as f:
+            text = f.read().replace('"alice"', '"codex"')
+        fake = json.dumps("%s %s" % (shlex.quote(sys.executable), shlex.quote(FAKE)))
+        with open(path, "w") as f:
+            f.write(text.replace("cmd = " + fake, 'cmd = "codex exec -"', 1).replace('label = "Bob 2"\n', ""))
+        self.push_pr()
+        r = self.review()
+        self.assertIn("codex, gpt-x, low effort (Codex 9): fake review", r.stdout)
+        self.assertIn("<!-- codex, gpt-x, low effort (Codex 9): fake review -->", self.text())
+        self.post("--yes")
+        self.assertTrue(self.posted()["comments"][0]["body"].endswith(
+            "<sub>Found by bob \u00b7 gpt-x, low effort (Codex 9)</sub>"))
+        self.assertIn('"model": "gpt-x"', self.revq("log").stdout)
 
     def test_deleted_file_is_rebuilt_from_the_existing_reviews(self):
         self.push_pr()
@@ -1033,7 +1053,7 @@ class TestPullRequest(RepoCase):
 
 
 class TestPullRequestParts(unittest.TestCase):
-    META = {"repo": "o/r", "number": 5, "title": "T --> x", "head": "a" * 40, "problems": ["bad --> thing"], "notes": {"x": "fine --> <!-- here"},
+    META = {"repo": "o/r", "number": 5, "title": "T --> x", "head": "a" * 40, "problems": ["bad --> thing"], "notes": {"x": "fine --> <!-- here"}, "agents": {"x": {"name": "X"}},
             "summary": "Sum", "comments": []}
 
     def comment(self, body, **kw):
@@ -1096,18 +1116,56 @@ class TestPullRequestParts(unittest.TestCase):
             self.assertEqual(w(already), already)
         self.assertEqual(w("Minor detail here."), "**Nit:** Minor detail here.")
 
-    def test_describe_agent(self):
-        def d(cmd, stderr="", **kw):
-            return revq_mod.describe_agent(dict({"name": "n", "cmd": cmd}, **kw), stderr)
-        self.assertEqual(d("claude -p --model sonnet --effort xhigh --tools 'a b'"), "Claude Code with sonnet (xhigh)")
-        self.assertEqual(d("/opt/bin/claude -p --model=opus"), "Claude Code with opus")
-        self.assertEqual(d("claude -p"), "Claude Code")
-        head = "OpenAI Codex v1\n--------\nmodel: gpt-x\nprovider: openai\nreasoning effort: low\n--------\nmodel: fake\n"
-        self.assertEqual(d("codex exec -m other -", head), "Codex with gpt-x (low)")
-        self.assertEqual(d("codex exec -m other -"), "Codex with other")
-        self.assertEqual(d("my-script --model x"), "n")
-        self.assertEqual(d("it's broken"), "n")
-        self.assertEqual(d("codex exec -", head, label="Me"), "Me")
+    def info(self, cmd, stderr="", wt="/w/R1-n", since=0, **kw):
+        return revq_mod.agent_info(dict({"name": "n", "cmd": cmd}, **kw), wt, since, stderr)
+
+    def test_agent_info_codex(self):
+        head = ("WARNING: x\nOpenAI Codex v1.2.3\n--------\nmodel: gpt-x\nprovider: openai\nreasoning effort: low\n"
+                "--------\nuser\nmodel: fake\nreasoning effort: fake\n")
+        i = self.info("codex exec -m other -", head)
+        self.assertEqual((i["model"], i["effort"], i["version"], i["verified"]), ("gpt-x", "low", "1.2.3", True))
+        self.assertEqual(revq_mod.describe_agent(i), "gpt-x, low effort (Codex 1.2.3)")
+        i = self.info("codex exec -m other -", "something else")
+        self.assertEqual(revq_mod.describe_agent(i), "other as requested (Codex)")
+        self.assertEqual(revq_mod.describe_agent(self.info("codex exec -", "")), "Codex (model not known)")
+
+    def test_agent_info_claude(self):
+        root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        wt = os.path.join(root, "it's a.repo", "wt", "R1-n")
+        folder = os.path.join(root, "projects", "".join(c if c.isalnum() else "-" for c in wt))
+        os.makedirs(folder)
+        def line(model, effort="high"):
+            return json.dumps({"type": "assistant", "message": {"model": model}, "effort": effort, "version": "2.1"})
+        with open(os.path.join(folder, "s.jsonl"), "w") as f:
+            f.write("\n".join(["not json", json.dumps({"type": "user", "message": "hi"}), line("<synthetic>"),
+                               line("small", "low"), line("claude-big-5"), line("claude-big-5")]))
+        old = os.environ.get("CLAUDE_CONFIG_DIR")
+        os.environ["CLAUDE_CONFIG_DIR"] = root
+        try:
+            i = self.info("X=1 claude -p --model big --effort=max", wt=wt)
+            late = self.info("claude -p --model big --effort=max", wt=wt, since=revq_mod.now() + 100)
+            other = self.info("claude -p", wt=wt + "2")
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR")
+            if old is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = old
+        self.assertEqual(revq_mod.describe_agent(i), "claude-big-5 + small, high effort (Claude Code 2.1)")
+        self.assertEqual(revq_mod.describe_agent(late), "big as requested, max effort (Claude Code)")
+        self.assertFalse(other["verified"])
+
+    def test_agent_info_agy_and_others(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".log") as f:
+            f.write("I1 server.go:1] Language server version: 1.5.31\nx] Propagating selected model override to backend: "
+                    'label="Gemini 4 Neon (Medium)"\n')
+            f.flush()
+            i = self.info("agy --log-file %s -p x" % f.name)
+        self.assertEqual(revq_mod.describe_agent(i), "Gemini 4 Neon, medium effort (Antigravity 1.5.31)")
+        self.assertFalse(self.info("agy --log-file /nonexistent -p x")["verified"])
+        self.assertFalse(self.info("agy -p x")["verified"])
+        for cmd in ("my-script --model x", "it's broken", ""):
+            self.assertEqual(revq_mod.describe_agent(self.info(cmd)), "n")
+        self.assertEqual(revq_mod.describe_agent(self.info("codex exec -", label="Me")), "Me")
 
     def test_diff_hunks(self):
         d = tempfile.mkdtemp()
